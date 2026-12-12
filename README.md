@@ -53,7 +53,10 @@ make install-global
 
 # 6. Use from ANY project directory on your machine:
 cd ~/Projects/any-other-project
-qwen4-worker up --here        # or: qwen4-worker attach . (if Colab is already up)
+qwen4-worker tui              # interactive Terminal UI (VRAM estimator, quant, ctx, MTP, reasoning)
+qwen4-worker config show      # view active config table (CLI > .env > profiles.yaml)
+qwen4-worker up --here --ctx-size 98304 --reasoning high   # CLI overrides .env on the fly
+# (or: qwen4-worker attach . if Colab is already running)
 agy                           # or: claude / opencode — say "implement with qwen4-worker"
 
 # 7. Dispatch single or parallel strict-English work orders

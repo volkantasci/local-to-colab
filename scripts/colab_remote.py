@@ -2,16 +2,17 @@
 """
 One-Command Remote Google Colab Orchestrator powered by official `google-colab-cli`.
 
-Eliminates manual browser notebook upload and manual `.env` copy-paste:
-  - `python3 scripts/colab_remote.py up [--profile pro-l4-24gb] [--session qwen4-worker]`
-      1. Allocates (or reuses) a Colab GPU session matching the profile in `config/profiles.yaml`.
-      2. Uploads `config/profiles.yaml` and `colab/auth_compat_proxy.py` to `/content/qwen4_runtime/`.
-      3. Executes `colab/remote_bootstrap.py` remotely via `colab exec`.
-      4. Captures the live `https://*.trycloudflare.com` endpoint, updates local `.env` automatically,
-         restarts the persistent Podman worker container, and verifies end-to-end `/health`.
-  - `python3 scripts/colab_remote.py status` : Check Colab session state + local worker health.
-  - `python3 scripts/colab_remote.py logs`   : Tail remote backend/proxy/cloudflared logs.
-  - `python3 scripts/colab_remote.py down`   : Stop & release the billable Colab GPU VM cleanly.
+Supports layered configuration with strict precedence:
+  CLI flags (`--profile`, `--gpu`, `--quant`, `--ctx-size`, `--reasoning`, ...)
+    > `.env` settings
+    > `config/profiles.yaml` defaults
+
+Subcommands:
+  - `up`     : Provision Colab GPU, boot Qwen 4 stack with overrides, update .env & restart Podman worker
+  - `config` : Inspect (`show`), update (`set KEY=VALUE`), reset (`reset`), or launch interactive TUI
+  - `status` : Show active Colab sessions & local worker health
+  - `logs`   : Tail remote Colab backend/proxy/cloudflared logs
+  - `down`   : Stop & release the billable Colab GPU VM cleanly
 """
 
 from __future__ import annotations
@@ -19,25 +20,22 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import secrets
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
+SCRIPT_DIR = Path(__file__).resolve().parent
+ROOT_DIR = SCRIPT_DIR.parent
 ENV_FILE = ROOT_DIR / ".env"
 PROFILES_FILE = ROOT_DIR / "config" / "profiles.yaml"
 PROXY_FILE = ROOT_DIR / "colab" / "auth_compat_proxy.py"
 BOOTSTRAP_FILE = ROOT_DIR / "colab" / "remote_bootstrap.py"
 
-PROFILE_TO_COLAB_GPU: dict[str, tuple[str, bool]] = {
-    "free-t4-16gb": ("T4", False),
-    "pro-l4-24gb": ("L4", False),
-    "pro-a100-40gb": ("A100", False),
-    "ultra-a100-80gb": ("A100", True),
-}
+sys.path.insert(0, str(SCRIPT_DIR))
+import colab_config  # noqa: E402
 
 
 def find_colab_bin() -> str:
@@ -52,44 +50,6 @@ def find_colab_bin() -> str:
     )
 
 
-def load_env(path: Path) -> dict[str, str]:
-    env: dict[str, str] = {}
-    if not path.exists():
-        return env
-    for raw in path.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        k, v = line.split("=", 1)
-        v = v.strip()
-        if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
-            v = v[1:-1]
-        env[k.strip()] = v
-    return env
-
-
-def upsert_env_vars(path: Path, updates: dict[str, str]) -> None:
-    if not path.exists():
-        example = ROOT_DIR / ".env.example"
-        lines = example.read_text(encoding="utf-8").splitlines() if example.exists() else []
-    else:
-        lines = path.read_text(encoding="utf-8").splitlines()
-
-    remaining = dict(updates)
-    new_lines: list[str] = []
-    for line in lines:
-        m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=", line)
-        if m and m.group(1) in remaining:
-            key = m.group(1)
-            new_lines.append(f"{key}={remaining.pop(key)}")
-        else:
-            new_lines.append(line)
-    for k, v in remaining.items():
-        new_lines.append(f"{k}={v}")
-
-    path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
-
-
 def run_colab(colab_bin: str, args: list[str], auth_mode: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     cmd = [colab_bin, f"--auth={auth_mode}", *args]
     return subprocess.run(cmd, text=True, capture_output=True, check=check)
@@ -100,32 +60,123 @@ def session_exists(colab_bin: str, session: str, auth_mode: str) -> bool:
     return proc.returncode == 0
 
 
-def cmd_up(args: argparse.Namespace) -> int:
-    colab_bin = find_colab_bin()
-    env = load_env(ENV_FILE)
-    profile = args.profile or env.get("COLAB_PROFILE") or "pro-l4-24gb"
-    if profile not in PROFILE_TO_COLAB_GPU:
-        raise SystemExit(
-            f"Unsupported profile '{profile}'. Choose one of: {', '.join(PROFILE_TO_COLAB_GPU)}"
-        )
-    gpu, high_mem = PROFILE_TO_COLAB_GPU[profile]
-    session = args.session
+def print_config_table(eff: colab_config.EffectiveColabConfig) -> None:
+    est = colab_config.estimate_vram_and_speed(eff)
+    preview = colab_config.build_cli_preview(eff)
+    try:
+        from rich.console import Console
+        from rich.panel import Panel
+        from rich.table import Table
 
+        console = Console()
+        table = Table(title="Effective Colab Qwen 4 Configuration (CLI > .env > profiles.yaml)", show_lines=False)
+        table.add_column("Setting", style="cyan", no_wrap=True)
+        table.add_column("Value", style="bold white")
+        table.add_column("Source", style="magenta")
+
+        rows = [
+            ("profile", eff.profile),
+            ("gpu", f"{eff.gpu} (high_mem={eff.high_mem})"),
+            ("engine", "vLLM (FP8)" if eff.use_vllm else "llama-server (CUDA 12.8)"),
+            ("quant", "Qwen4-35B-A3B-FP8" if eff.use_vllm else eff.quant),
+            ("ctx_size", str(eff.ctx_size)),
+            ("parallel", str(eff.parallel)),
+            ("batch_size / ubatch_size", f"{eff.batch_size} / {eff.ubatch_size}"),
+            ("lazy_mode", eff.lazy_mode),
+            ("cache_kv", eff.cache_kv),
+            ("enable_mtp", f"{eff.enable_mtp} (draft_n_max={eff.mtp_draft_max})"),
+            ("reasoning_effort", eff.reasoning_effort),
+            ("sampling", f"temp={eff.temp}, top_p={eff.top_p}, top_k={eff.top_k}, presence_penalty={eff.presence_penalty}"),
+            ("session", eff.session),
+        ]
+        source_keys = [
+            "profile", "gpu", "use_vllm", "quant", "ctx_size", "parallel", "batch_size",
+            "lazy_mode", "cache_kv", "enable_mtp", "reasoning_effort", "temp", "session",
+        ]
+        for (label, val), sk in zip(rows, source_keys):
+            src = eff.sources.get(sk, "profile")
+            src_style = {"cli": "[bold yellow]cli[/]", ".env": "[green].env[/]", "profile": "[dim]profile[/]"}.get(src, src)
+            table.add_row(label, val, src_style)
+
+        console.print(table)
+        vram_color = {"SAFE": "green", "TIGHT": "yellow", "OOM_RISK": "bold red"}[est["status"]]
+        summary = (
+            f"Target GPU   : [bold]{est['gpu_label']}[/]\n"
+            f"Est. VRAM    : [{vram_color}]{est['estimated_vram_gb']:.2f} / {est['usable_vram_gb']:.1f} GiB "
+            f"(headroom {est['headroom_gb']:+.2f} GiB — {est['status']})[/]\n"
+            f"Est. Speed   : [bold cyan]{est['est_tps_range']}[/]\n"
+            f"CLI Command  : [dim]{preview}[/]"
+        )
+        if est["ram_warning"]:
+            summary += f"\n[bold yellow]RAM Warning  : {est['ram_warning']}[/]"
+        console.print(Panel(summary, title="Hardware Budget & Speed Estimate", border_style=vram_color))
+    except ImportError:
+        print(json.dumps({"config": eff.to_env_overrides(), "estimate": est, "cli": preview}, indent=2))
+
+
+def extract_cli_overrides(args: argparse.Namespace) -> dict[str, Any]:
+    ov: dict[str, Any] = {}
+    mapping = [
+        ("profile", "profile"),
+        ("gpu", "gpu"),
+        ("high_mem", "high_mem"),
+        ("quant", "quant"),
+        ("ctx_size", "ctx_size"),
+        ("parallel", "parallel"),
+        ("batch_size", "batch_size"),
+        ("ubatch_size", "ubatch_size"),
+        ("lazy_mode", "lazy_mode"),
+        ("cache_kv", "cache_kv"),
+        ("enable_mtp", "enable_mtp"),
+        ("mtp_draft_max", "mtp_draft_max"),
+        ("reasoning", "reasoning_effort"),
+        ("temp", "temp"),
+        ("top_p", "top_p"),
+        ("top_k", "top_k"),
+        ("presence_penalty", "presence_penalty"),
+        ("use_vllm", "use_vllm"),
+        ("session", "session"),
+    ]
+    for attr, key in mapping:
+        val = getattr(args, attr, None)
+        if val is not None and val != "":
+            ov[key] = val
+    return ov
+
+
+def cmd_up(args: argparse.Namespace) -> int:
+    env_file = Path(args.env_file)
+    cli_overrides = extract_cli_overrides(args)
+    eff = colab_config.resolve_config(cli_overrides=cli_overrides, env_path=env_file, profiles_path=PROFILES_FILE)
+
+    print_config_table(eff)
+
+    if args.save:
+        colab_config.upsert_env_vars(env_file, eff.to_env_overrides())
+        print(f"[colab-remote] Saved effective overrides to {env_file}")
+
+    if args.dry_run:
+        print("[colab-remote][DRY-RUN] Config validated. No Colab GPU allocated.")
+        return 0
+
+    colab_bin = find_colab_bin()
+    env = colab_config.load_env_file(env_file)
     api_key = env.get("COLAB_API_KEY", "").strip()
     if not api_key or "replace-with" in api_key or len(api_key) < 16:
         api_key = "qwen4_" + secrets.token_urlsafe(36)
-        upsert_env_vars(ENV_FILE, {"COLAB_API_KEY": api_key})
+        colab_config.upsert_env_vars(env_file, {"COLAB_API_KEY": api_key})
         print("[colab-remote] Generated new 256-bit COLAB_API_KEY and saved to .env.")
 
+    session = eff.session
     if args.recreate and session_exists(colab_bin, session, args.auth):
         print(f"[colab-remote] Recreating session '{session}' (stopping existing VM)...")
         run_colab(colab_bin, ["stop", "-s", session], args.auth, check=False)
 
     if not session_exists(colab_bin, session, args.auth):
-        new_args = ["new", "-s", session, "--gpu", gpu]
-        if high_mem:
+        new_args = ["new", "-s", session, "--gpu", eff.gpu]
+        if eff.high_mem:
             new_args.append("--high-mem")
-        print(f"[colab-remote] Provisioning Colab GPU runtime: session={session} gpu={gpu} high_mem={high_mem} ...")
+        print(f"[colab-remote] Provisioning Colab GPU runtime: session={session} gpu={eff.gpu} high_mem={eff.high_mem} ...")
         proc = subprocess.run([colab_bin, f"--auth={args.auth}", *new_args], text=True)
         if proc.returncode != 0:
             raise SystemExit(
@@ -135,7 +186,6 @@ def cmd_up(args: argparse.Namespace) -> int:
     else:
         print(f"[colab-remote] Reusing active Colab session '{session}'.")
 
-    # Ensure remote directory exists and upload profiles + proxy
     print("[colab-remote] Uploading profiles.yaml and auth_compat_proxy.py ...")
     subprocess.run(
         [colab_bin, f"--auth={args.auth}", "exec", "-s", session, "--timeout", "60"],
@@ -152,34 +202,34 @@ def cmd_up(args: argparse.Namespace) -> int:
         check=True,
     )
 
-    mtp_flag = "0" if args.no_mtp else env.get("COLAB_ENABLE_MTP", "1")
-    reasoning_effort = (args.reasoning or env.get("COLAB_REASONING_EFFORT", "low")).strip().lower()
-
-    exec_cmd = [
-        colab_bin,
-        f"--auth={args.auth}",
-        "exec",
-        "-s",
-        session,
-        "--timeout",
-        "900",
-        "--env",
-        f"PROFILE={profile}",
-        "--env",
-        f"COLAB_API_KEY={api_key}",
-        "--env",
-        f"USE_VLLM={'1' if args.use_vllm else '0'}",
-        "--env",
-        f"COLAB_ENABLE_MTP={mtp_flag}",
-        "--env",
-        f"COLAB_REASONING_EFFORT={reasoning_effort}",
-        "-f",
-        str(BOOTSTRAP_FILE),
-    ]
+    remote_env = {
+        "PROFILE": eff.profile,
+        "COLAB_API_KEY": api_key,
+        "USE_VLLM": "1" if eff.use_vllm else "0",
+        "COLAB_QUANT": eff.quant,
+        "COLAB_CTX_SIZE": str(eff.ctx_size),
+        "COLAB_PARALLEL": str(eff.parallel),
+        "COLAB_BATCH_SIZE": str(eff.batch_size),
+        "COLAB_UBATCH_SIZE": str(eff.ubatch_size),
+        "COLAB_LAZY_MODE": eff.lazy_mode,
+        "COLAB_CACHE_KV": eff.cache_kv,
+        "COLAB_ENABLE_MTP": "1" if eff.enable_mtp else "0",
+        "COLAB_MTP_DRAFT_MAX": str(eff.mtp_draft_max),
+        "COLAB_REASONING_EFFORT": eff.reasoning_effort,
+        "COLAB_TEMP": str(eff.temp),
+        "COLAB_TOP_P": str(eff.top_p),
+        "COLAB_TOP_K": str(eff.top_k),
+        "COLAB_PRESENCE_PENALTY": str(eff.presence_penalty),
+    }
     if os.environ.get("HF_TOKEN"):
-        exec_cmd.extend(["--env", f"HF_TOKEN={os.environ['HF_TOKEN']}"])
+        remote_env["HF_TOKEN"] = os.environ["HF_TOKEN"]
 
-    print(f"[colab-remote] Bootstrapping Qwen 4 ({profile}) on Colab session '{session}' (first download takes ~2-4 min)...")
+    exec_cmd = [colab_bin, f"--auth={args.auth}", "exec", "-s", session, "--timeout", "900"]
+    for k, v in remote_env.items():
+        exec_cmd.extend(["--env", f"{k}={v}"])
+    exec_cmd.extend(["-f", str(BOOTSTRAP_FILE)])
+
+    print(f"[colab-remote] Bootstrapping Qwen 4 ({eff.profile} / {eff.quant}) on Colab session '{session}' ...")
     ready_payload: dict | None = None
     with subprocess.Popen(
         exec_cmd,
@@ -201,8 +251,8 @@ def cmd_up(args: argparse.Namespace) -> int:
     if not ready_payload or not ready_payload.get("base_url"):
         raise SystemExit("Remote bootstrap finished without emitting QWEN4_READY_JSON.")
 
-    upsert_env_vars(
-        ENV_FILE,
+    colab_config.upsert_env_vars(
+        env_file,
         {
             "COLAB_PROFILE": str(ready_payload["profile"]),
             "COLAB_API_BASE_URL": str(ready_payload["base_url"]),
@@ -210,21 +260,98 @@ def cmd_up(args: argparse.Namespace) -> int:
             "COLAB_SERVED_MODEL": str(ready_payload["served_model"]),
         },
     )
-    print(f"\n[colab-remote] Updated {ENV_FILE} with live endpoint: {ready_payload['base_url']}")
+    print(f"\n[colab-remote] Updated {env_file} with live endpoint: {ready_payload['base_url']}")
     print("[colab-remote] Restarting persistent Podman worker & verifying health ...")
     subprocess.run([str(ROOT_DIR / "scripts" / "worker.sh"), "restart"], check=True)
     subprocess.run([str(ROOT_DIR / "scripts" / "worker.sh"), "health"], check=True)
-    print("\n[colab-remote] Ready! Run `make smoke-test` or dispatch tasks via `scripts/dispatch.py`.")
-    print(f"[colab-remote] When finished, release the GPU VM with: make colab-down")
+    print("\n[colab-remote] Ready! Run `qwen4-worker smoke-test` or dispatch tasks.")
+    print("[colab-remote] When finished, release the GPU VM with: qwen4-worker down")
     return 0
+
+
+def cmd_config(args: argparse.Namespace) -> int:
+    env_file = Path(args.env_file)
+    action = args.config_action
+
+    if action == "show":
+        eff = colab_config.resolve_config(env_path=env_file, profiles_path=PROFILES_FILE)
+        print_config_table(eff)
+        return 0
+
+    if action == "reset":
+        colab_config.reset_env_overrides(env_file, profile=args.profile or None)
+        eff = colab_config.resolve_config(env_path=env_file, profiles_path=PROFILES_FILE)
+        print(f"[colab-config] Reset Colab overrides in {env_file} to profile '{eff.profile}' defaults.")
+        print_config_table(eff)
+        return 0
+
+    if action == "set":
+        if not args.pairs:
+            raise SystemExit("Usage: qwen4-worker config set KEY=VALUE [KEY2=VALUE2 ...]")
+        updates: dict[str, str] = {}
+        alias_map = {
+            "profile": "COLAB_PROFILE",
+            "gpu": "COLAB_GPU",
+            "high_mem": "COLAB_HIGH_MEM",
+            "quant": "COLAB_QUANT",
+            "ctx_size": "COLAB_CTX_SIZE",
+            "ctx": "COLAB_CTX_SIZE",
+            "parallel": "COLAB_PARALLEL",
+            "batch_size": "COLAB_BATCH_SIZE",
+            "ubatch_size": "COLAB_UBATCH_SIZE",
+            "lazy_mode": "COLAB_LAZY_MODE",
+            "cache_kv": "COLAB_CACHE_KV",
+            "enable_mtp": "COLAB_ENABLE_MTP",
+            "mtp": "COLAB_ENABLE_MTP",
+            "mtp_draft_max": "COLAB_MTP_DRAFT_MAX",
+            "reasoning": "COLAB_REASONING_EFFORT",
+            "reasoning_effort": "COLAB_REASONING_EFFORT",
+            "temp": "COLAB_TEMP",
+            "top_p": "COLAB_TOP_P",
+            "top_k": "COLAB_TOP_K",
+            "presence_penalty": "COLAB_PRESENCE_PENALTY",
+            "use_vllm": "COLAB_USE_VLLM",
+            "session": "COLAB_SESSION",
+        }
+        for pair in args.pairs:
+            if "=" not in pair:
+                raise SystemExit(f"Invalid assignment '{pair}'. Expected KEY=VALUE.")
+            raw_k, val = pair.split("=", 1)
+            k = raw_k.strip()
+            env_k = alias_map.get(k.lower(), k.upper())
+            if env_k not in colab_config.OVERRIDE_ENV_KEYS:
+                raise SystemExit(
+                    f"Unsupported config key '{raw_k}'. Allowed keys: {', '.join(sorted(alias_map.keys()))}"
+                )
+            updates[env_k] = val.strip()
+
+        # Validate merged env before writing to disk
+        merged_env = colab_config.load_env_file(env_file)
+        if "COLAB_PROFILE" in updates and len(updates) == 1:
+            # Switching profile alone clears stale hardware overrides so new profile defaults take effect
+            for stale_k in ("COLAB_GPU", "COLAB_HIGH_MEM", "COLAB_QUANT", "COLAB_CTX_SIZE", "COLAB_PARALLEL", "COLAB_BATCH_SIZE", "COLAB_UBATCH_SIZE", "COLAB_LAZY_MODE", "COLAB_CACHE_KV", "COLAB_USE_VLLM"):
+                merged_env.pop(stale_k, None)
+            colab_config.reset_env_overrides(env_file, profile=updates["COLAB_PROFILE"])
+        merged_env.update(updates)
+        eff = colab_config.resolve_config(env_dict=merged_env, profiles_path=PROFILES_FILE)
+        colab_config.upsert_env_vars(env_file, updates)
+        print(f"[colab-config] Updated {env_file}: {', '.join(f'{k}={v}' for k, v in updates.items())}")
+        print_config_table(eff)
+        return 0
+
+    return 2
 
 
 def cmd_status(args: argparse.Namespace) -> int:
     colab_bin = find_colab_bin()
+    eff = colab_config.resolve_config(
+        cli_overrides={"session": args.session} if args.session else None,
+        env_path=Path(args.env_file),
+    )
     print("=== Colab Sessions ===")
     subprocess.run([colab_bin, f"--auth={args.auth}", "sessions"], check=False)
-    print(f"\n=== Session '{args.session}' Detail ===")
-    subprocess.run([colab_bin, f"--auth={args.auth}", "status", "-s", args.session], check=False)
+    print(f"\n=== Session '{eff.session}' Detail ===")
+    subprocess.run([colab_bin, f"--auth={args.auth}", "status", "-s", eff.session], check=False)
     print("\n=== Worker & Endpoint Health ===")
     subprocess.run([str(ROOT_DIR / "scripts" / "worker.sh"), "health"], check=False)
     return 0
@@ -232,15 +359,19 @@ def cmd_status(args: argparse.Namespace) -> int:
 
 def cmd_logs(args: argparse.Namespace) -> int:
     colab_bin = find_colab_bin()
+    eff = colab_config.resolve_config(
+        cli_overrides={"session": args.session} if args.session else None,
+        env_path=Path(args.env_file),
+    )
     script = (
         "from pathlib import Path\n"
-        f"for name in ('proxy.log', 'backend.log', 'cloudflared.log'):\n"
+        "for name in ('proxy.log', 'backend.log', 'cloudflared.log'):\n"
         "    p = Path('/content/qwen4_runtime/logs') / name\n"
         "    print(f'=== {name} ===')\n"
         f"    print('\\n'.join(p.read_text(errors='ignore').splitlines()[-{args.lines}:]) if p.exists() else '(missing)')\n"
     )
     proc = subprocess.run(
-        [colab_bin, f"--auth={args.auth}", "exec", "-s", args.session, "--timeout", "30"],
+        [colab_bin, f"--auth={args.auth}", "exec", "-s", eff.session, "--timeout", "30"],
         input=script,
         text=True,
     )
@@ -249,37 +380,70 @@ def cmd_logs(args: argparse.Namespace) -> int:
 
 def cmd_down(args: argparse.Namespace) -> int:
     colab_bin = find_colab_bin()
-    print(f"[colab-remote] Stopping Colab session '{args.session}' to stop compute billing ...")
-    proc = subprocess.run([colab_bin, f"--auth={args.auth}", "stop", "-s", args.session])
+    eff = colab_config.resolve_config(
+        cli_overrides={"session": args.session} if args.session else None,
+        env_path=Path(args.env_file),
+    )
+    print(f"[colab-remote] Stopping Colab session '{eff.session}' to stop compute billing ...")
+    proc = subprocess.run([colab_bin, f"--auth={args.auth}", "stop", "-s", eff.session])
     return proc.returncode
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Automate Google Colab Qwen 4 runtime via google-colab-cli")
-    parser.add_argument("--session", "-s", default="qwen4-worker", help="Colab CLI session name (default: qwen4-worker)")
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Automate & configure Google Colab Qwen 4 runtime")
+    parser.add_argument("--session", "-s", default="", help="Colab CLI session name (overrides COLAB_SESSION)")
     parser.add_argument("--auth", choices=("oauth2", "adc"), default="oauth2", help="google-colab-cli auth mode")
+    parser.add_argument("--env-file", default=str(ENV_FILE), help="Path to local .env file")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p_up = sub.add_parser("up", help="Provision Colab GPU, boot Qwen 4 stack, update .env, and restart Podman worker")
-    p_up.add_argument("--profile", default="", help="Profile from config/profiles.yaml (default: COLAB_PROFILE in .env)")
-    p_up.add_argument(
-        "--reasoning",
-        choices=("xhigh", "high", "low", "off", "auto"),
-        default="",
-        help="Qwen 4 worker reasoning effort (default: COLAB_REASONING_EFFORT in .env or 'low')",
-    )
-    p_up.add_argument("--no-mtp", action="store_true", help="Disable built-in MTP speculative decoding")
-    p_up.add_argument("--use-vllm", action="store_true", help="Use vLLM FP8 backend (ultra-a100-80gb only)")
+    p_up = sub.add_parser("up", help="Provision Colab GPU, boot Qwen 4 with optional CLI overrides, sync .env & restart worker")
+    p_up.add_argument("--profile", choices=("free-t4-16gb", "pro-l4-24gb", "pro-a100-40gb", "ultra-a100-80gb"), default=None)
+    p_up.add_argument("--gpu", choices=colab_config.ALLOWED_GPUS, default=None, help="Override Colab GPU accelerator")
+    p_up.add_argument("--high-mem", dest="high_mem", action="store_true", default=None, help="Request high-RAM Colab VM")
+    p_up.add_argument("--no-high-mem", dest="high_mem", action="store_false", help="Disable high-RAM VM flag")
+    p_up.add_argument("--quant", choices=tuple(colab_config.QUANT_CATALOG.keys()), default=None, help="Override Unsloth GGUF quantization")
+    p_up.add_argument("--ctx-size", "--ctx", dest="ctx_size", type=int, default=None, help="Override context window (e.g. 32768, 65536, 98304, 131072)")
+    p_up.add_argument("--parallel", type=int, default=None, help="Override llama-server parallel slot count (1-8)")
+    p_up.add_argument("--batch-size", type=int, default=None, help="Override logical batch size")
+    p_up.add_argument("--ubatch-size", type=int, default=None, help="Override physical ubatch size")
+    p_up.add_argument("--lazy-mode", choices=colab_config.ALLOWED_LAZY_MODES, default=None, help="Engram mmap lazy mode (on=disk, off=RAM)")
+    p_up.add_argument("--cache-kv", choices=colab_config.ALLOWED_KV_TYPES, default=None, help="KV cache quantization (q8_0, q4_0, f16)")
+    p_up.add_argument("--mtp", dest="enable_mtp", action="store_true", default=None, help="Enable built-in MTP speculative decoding")
+    p_up.add_argument("--no-mtp", dest="enable_mtp", action="store_false", help="Disable built-in MTP speculative decoding")
+    p_up.add_argument("--mtp-draft-max", type=int, default=None, help="MTP draft tokens per step (1-8, recommended: 3)")
+    p_up.add_argument("--reasoning", choices=colab_config.ALLOWED_REASONING_EFFORTS, default=None, help="Qwen 4 reasoning effort (low, high, xhigh, off, auto)")
+    p_up.add_argument("--temp", type=float, default=None, help="Sampling temperature (0.0-2.0)")
+    p_up.add_argument("--top-p", type=float, default=None, help="Sampling top_p (0.0-1.0]")
+    p_up.add_argument("--top-k", type=int, default=None, help="Sampling top_k")
+    p_up.add_argument("--presence-penalty", type=float, default=None, help="Sampling presence penalty (-2.0 to 2.0)")
+    p_up.add_argument("--use-vllm", dest="use_vllm", action="store_true", default=None, help="Use vLLM FP8 backend (A100 80GB / H100)")
+    p_up.add_argument("--no-vllm", dest="use_vllm", action="store_false", help="Use llama-server GGUF backend")
+    p_up.add_argument("--save", action="store_true", help="Also persist CLI overrides into .env")
+    p_up.add_argument("--dry-run", action="store_true", help="Print resolved config + VRAM estimate without starting Colab")
     p_up.add_argument("--recreate", action="store_true", help="Stop and recreate the Colab session from scratch")
+
+    p_cfg = sub.add_parser("config", help="Show, set, or reset Colab config overrides in .env")
+    cfg_sub = p_cfg.add_subparsers(dest="config_action", required=True)
+    cfg_sub.add_parser("show", help="Show effective config table with sources and VRAM estimate")
+    p_set = cfg_sub.add_parser("set", help="Persist key=value overrides into .env (e.g. reasoning=high ctx=98304)")
+    p_set.add_argument("pairs", nargs="+", help="Assignments like profile=pro-l4-24gb ctx=98304 reasoning=low mtp=1")
+    p_reset = cfg_sub.add_parser("reset", help="Reset Colab overrides in .env back to profile defaults")
+    p_reset.add_argument("--profile", choices=("free-t4-16gb", "pro-l4-24gb", "pro-a100-40gb", "ultra-a100-80gb"), default="")
 
     sub.add_parser("status", help="Show active Colab sessions and worker health")
     p_logs = sub.add_parser("logs", help="Tail remote Colab inference/proxy/tunnel logs")
     p_logs.add_argument("-n", "--lines", type=int, default=40)
     sub.add_parser("down", help="Stop and release the remote Colab GPU VM")
+    return parser
 
+
+def main() -> int:
+    parser = build_parser()
     args = parser.parse_args()
     if args.command == "up":
         return cmd_up(args)
+    if args.command == "config":
+        return cmd_config(args)
     if args.command == "status":
         return cmd_status(args)
     if args.command == "logs":

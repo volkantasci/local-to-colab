@@ -109,11 +109,39 @@ def main() -> int:
     defaults = cfg["defaults"]
     if profile_name not in cfg["profiles"]:
         raise ValueError(f"Unknown profile '{profile_name}'. Available: {list(cfg['profiles'].keys())}")
-    prof = cfg["profiles"][profile_name]
+    prof = dict(cfg["profiles"][profile_name])
     served_model = str(defaults["served_model_name"])
 
-    print(f"[bootstrap] Profile: {profile_name} ({prof['description']})", flush=True)
-    if vram_gb + 0.5 < float(prof["min_vram_gb"]):
+    # Apply explicit runtime overrides forwarded by host CLI / .env
+    if os.environ.get("COLAB_QUANT", "").strip():
+        qdir = os.environ["COLAB_QUANT"].strip()
+        prof["quant_dir"] = qdir
+        prof["primary_file"] = f"{qdir}/Qwen4-35B-A3B-{qdir}-00001-of-00002.gguf"
+        prof["allow_patterns"] = [f"{qdir}/*.gguf"]
+    if os.environ.get("COLAB_CTX_SIZE", "").strip():
+        prof["ctx_size"] = int(os.environ["COLAB_CTX_SIZE"])
+    if os.environ.get("COLAB_PARALLEL", "").strip():
+        prof["parallel"] = int(os.environ["COLAB_PARALLEL"])
+    if os.environ.get("COLAB_BATCH_SIZE", "").strip():
+        prof["batch_size"] = int(os.environ["COLAB_BATCH_SIZE"])
+    if os.environ.get("COLAB_UBATCH_SIZE", "").strip():
+        prof["ubatch_size"] = int(os.environ["COLAB_UBATCH_SIZE"])
+    if os.environ.get("COLAB_LAZY_MODE", "").strip():
+        prof["lazy_mode"] = os.environ["COLAB_LAZY_MODE"].strip().lower()
+    if os.environ.get("COLAB_CACHE_KV", "").strip():
+        kv = os.environ["COLAB_CACHE_KV"].strip().lower()
+        prof["cache_type_k"] = kv
+        prof["cache_type_v"] = kv
+    if os.environ.get("COLAB_MTP_DRAFT_MAX", "").strip():
+        prof["spec_draft_n_max"] = int(os.environ["COLAB_MTP_DRAFT_MAX"])
+
+    print(
+        f"[bootstrap] Profile: {profile_name} | quant={prof['quant_dir']} ctx={prof['ctx_size']} "
+        f"parallel={prof['parallel']} lazy={prof['lazy_mode']} kv={prof['cache_type_k']}",
+        flush=True,
+    )
+    # Warn rather than hard-abort if user intentionally overrode GPU/quant on CLI
+    if vram_gb + 0.5 < float(prof["min_vram_gb"]) and not os.environ.get("COLAB_QUANT", "").strip():
         raise RuntimeError(
             f"Profile '{profile_name}' requires >= {prof['min_vram_gb']} GB VRAM, "
             f"but runtime has {vram_gb:.2f} GB ({gpu_name})."
@@ -141,7 +169,15 @@ def main() -> int:
     print(f"[bootstrap] Ports selected -> backend={backend_host}:{backend_port}, proxy={proxy_host}:{proxy_port}", flush=True)
 
     backend_env = os.environ.copy()
-    sampling = defaults["sampling"]
+    sampling = dict(defaults["sampling"])
+    if os.environ.get("COLAB_TEMP", "").strip():
+        sampling["temperature"] = float(os.environ["COLAB_TEMP"])
+    if os.environ.get("COLAB_TOP_P", "").strip():
+        sampling["top_p"] = float(os.environ["COLAB_TOP_P"])
+    if os.environ.get("COLAB_TOP_K", "").strip():
+        sampling["top_k"] = int(os.environ["COLAB_TOP_K"])
+    if os.environ.get("COLAB_PRESENCE_PENALTY", "").strip():
+        sampling["presence_penalty"] = float(os.environ["COLAB_PRESENCE_PENALTY"])
     spec_cfg = defaults.get("speculative") or {}
     mtp_enabled = (
         (mtp_override != "0") if mtp_override else bool(spec_cfg.get("enabled", True))

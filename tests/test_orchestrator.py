@@ -179,4 +179,111 @@ def test_auth_proxy_strips_thinking_when_reasoning_effort_off() -> None:
         os.environ["PROXY_REASONING_EFFORT"] = "low"
 
 
+def test_colab_config_precedence_and_env_roundtrip(tmp_path: Path) -> None:
+    import colab_config  # noqa: E402
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "COLAB_PROFILE=pro-l4-24gb\n"
+        "COLAB_API_KEY=qwen4_keep_this_secret_123456\n"
+        "WORKSPACE_DIR=/tmp/my-project\n"
+        "COLAB_CTX_SIZE=98304\n"
+        "COLAB_REASONING_EFFORT=high\n",
+        encoding="utf-8",
+    )
+
+    # 1. .env overrides profile default
+    eff_env = colab_config.resolve_config(env_path=env_file)
+    assert eff_env.ctx_size == 98304 and eff_env.sources["ctx_size"] == ".env"
+    assert eff_env.reasoning_effort == "high" and eff_env.sources["reasoning_effort"] == ".env"
+    assert eff_env.quant == "UD-IQ4_XS" and eff_env.sources["quant"] == "profile"
+
+    # 2. CLI overrides .env
+    eff_cli = colab_config.resolve_config(
+        cli_overrides={"ctx_size": 131072, "reasoning_effort": "low", "enable_mtp": False},
+        env_path=env_file,
+    )
+    assert eff_cli.ctx_size == 131072 and eff_cli.sources["ctx_size"] == "cli"
+    assert eff_cli.reasoning_effort == "low" and eff_cli.sources["reasoning_effort"] == "cli"
+    assert eff_cli.enable_mtp is False and eff_cli.sources["enable_mtp"] == "cli"
+
+    # 3. Switching --profile on CLI adopts the new profile's hardware defaults (ignores stale L4 ctx override)
+    eff_t4 = colab_config.resolve_config(cli_overrides={"profile": "free-t4-16gb"}, env_path=env_file)
+    assert eff_t4.gpu == "T4"
+    assert eff_t4.quant == "UD-IQ2_XXS"
+    assert eff_t4.ctx_size == 32768
+    assert eff_t4.lazy_mode == "on"
+
+    # 4. Resetting overrides preserves secrets and WORKSPACE_DIR
+    colab_config.reset_env_overrides(env_file, profile="pro-l4-24gb")
+    saved = colab_config.load_env_file(env_file)
+    assert saved["COLAB_API_KEY"] == "qwen4_keep_this_secret_123456"
+    assert saved["WORKSPACE_DIR"] == "/tmp/my-project"
+    assert "COLAB_CTX_SIZE" not in saved
+
+
+def test_vram_estimator_flags_oom_and_ram_warnings() -> None:
+    import colab_config  # noqa: E402
+
+    safe_l4 = colab_config.resolve_config(env_dict={"COLAB_PROFILE": "pro-l4-24gb"})
+    est_l4 = colab_config.estimate_vram_and_speed(safe_l4)
+    assert est_l4["status"] == "SAFE"
+    assert est_l4["ram_warning"] == ""
+
+    oom_t4 = colab_config.resolve_config(
+        cli_overrides={"profile": "free-t4-16gb", "quant": "UD-Q8_K_XL", "lazy_mode": "off"},
+        env_dict={},
+    )
+    est_oom = colab_config.estimate_vram_and_speed(oom_t4)
+    assert est_oom["status"] == "OOM_RISK"
+    assert "host RAM" in est_oom["ram_warning"]
+
+
+@pytest.mark.asyncio
+async def test_colab_tui_interactive_save_and_reset(tmp_path: Path) -> None:
+    import colab_config  # noqa: E402
+    import colab_tui  # noqa: E402
+    from textual.widgets import Select, Static, Switch
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "COLAB_PROFILE=pro-l4-24gb\n"
+        "COLAB_API_KEY=qwen4_tui_secret_key_987654\n"
+        "WORKSPACE_DIR=/tmp/demo\n",
+        encoding="utf-8",
+    )
+
+    app = colab_tui.Qwen4ConfigApp(env_path=env_file)
+    async with app.run_test(size=(120, 42)) as pilot:
+        await pilot.pause()
+        # Switch profile to free-t4-16gb -> widgets adopt T4 defaults
+        app.query_one("#sel-profile", Select).value = "free-t4-16gb"
+        await pilot.pause()
+        assert app.query_one("#sel-gpu", Select).value == "T4"
+        assert app.query_one("#sel-quant", Select).value == "UD-IQ2_XXS"
+
+        # Switch back to pro-l4-24gb, customize ctx=98304, reasoning=high, toggle MTP off, and save
+        app.query_one("#sel-profile", Select).value = "pro-l4-24gb"
+        await pilot.pause()
+        app.query_one("#sel-ctx", Select).value = 98304
+        app.query_one("#sel-reasoning", Select).value = "high"
+        app.query_one("#sw-mtp", Switch).value = False
+        await pilot.pause()
+
+        vram_text = str(app.query_one("#vram-summary", Static).render())
+        assert "NVIDIA L4" in vram_text
+
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+
+        saved = colab_config.load_env_file(env_file)
+        assert saved["COLAB_PROFILE"] == "pro-l4-24gb"
+        assert saved["COLAB_CTX_SIZE"] == "98304"
+        assert saved["COLAB_REASONING_EFFORT"] == "high"
+        assert saved["COLAB_ENABLE_MTP"] == "0"
+        assert saved["COLAB_API_KEY"] == "qwen4_tui_secret_key_987654"
+        assert saved["WORKSPACE_DIR"] == "/tmp/demo"
+
+
+
 

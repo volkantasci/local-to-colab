@@ -110,7 +110,29 @@ cmd_up() {
     set_env_val "WORKSPACE_DIR" "${abs_cwd}"
     echo "[qwen4-worker] Pre-attached WORKSPACE_DIR=${abs_cwd}"
   fi
-  exec "${PY}" "${ORCH_DIR}/scripts/colab_remote.py" up "${pass_args[@]}"
+  exec "${PY}" "${ORCH_DIR}/scripts/colab_remote.py" --env-file "${ENV_FILE}" up "${pass_args[@]}"
+}
+
+cmd_config() {
+  if [ "$#" -eq 0 ]; then
+    exec "${PY}" "${ORCH_DIR}/scripts/colab_tui.py" --env-file "${ENV_FILE}"
+  fi
+  case "$1" in
+    tui|ui)
+      shift
+      exec "${PY}" "${ORCH_DIR}/scripts/colab_tui.py" --env-file "${ENV_FILE}" "$@"
+      ;;
+    show|set|reset|-h|--help)
+      exec "${PY}" "${ORCH_DIR}/scripts/colab_remote.py" --env-file "${ENV_FILE}" config "$@"
+      ;;
+    *)
+      # Allow shorthand: `qwen4-worker config ctx=98304 reasoning=high`
+      if [[ "$1" == *"="* ]]; then
+        exec "${PY}" "${ORCH_DIR}/scripts/colab_remote.py" --env-file "${ENV_FILE}" config set "$@"
+      fi
+      exec "${PY}" "${ORCH_DIR}/scripts/colab_remote.py" --env-file "${ENV_FILE}" config "$@"
+      ;;
+  esac
 }
 
 cmd_down() {
@@ -229,7 +251,10 @@ Usage: qwen4-worker <command> [args...]
 
 Commands (run from ANY project directory):
   attach [DIR]            Mount DIR (default: .) into Podman /workspace (~1s, keeps Colab running)
-  up [--here] [--profile] Provision Colab GPU, boot Qwen 4, sync .env & restart Podman worker
+  up [--here] [FLAGS...]  Boot Colab Qwen 4 with CLI overrides (--profile, --gpu, --quant, --ctx-size,
+                          --parallel, --reasoning, --no-mtp, --lazy-mode, --cache-kv, --save, --dry-run)
+  config [show|set|reset] Open interactive Terminal UI (no args) or show/set/reset .env config
+  tui                     Open interactive Terminal UI configurator directly
   down                    Stop and release Colab GPU VM (stops compute billing)
   status                  Show attached workspace, Podman worker, and Colab sessions
   health                  Check Podman worker + Colab Qwen 4 /health
@@ -249,6 +274,8 @@ shift || true
 case "${subcmd}" in
   attach)          cmd_attach "$@" ;;
   up)              cmd_up "$@" ;;
+  config)          cmd_config "$@" ;;
+  tui|ui)          exec "${PY}" "${ORCH_DIR}/scripts/colab_tui.py" --env-file "${ENV_FILE}" "$@" ;;
   down)            cmd_down "$@" ;;
   status)          cmd_status "$@" ;;
   health)          cmd_health "$@" ;;

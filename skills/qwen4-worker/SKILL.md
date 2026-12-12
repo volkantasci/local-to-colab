@@ -25,6 +25,11 @@ qwen4-worker attach .
 
 # 3. If Colab Qwen 4 is not running yet (ask/inform the user first since GPU uses compute units):
 qwen4-worker up --here
+#    CLI overrides `.env` on the fly (e.g. --profile, --gpu, --quant, --ctx-size, --reasoning, --no-mtp, --save):
+#    qwen4-worker up --here --profile pro-l4-24gb --ctx-size 98304 --reasoning high
+#    Interactive Terminal UI / config inspection:
+#    qwen4-worker tui             # interactive Textual TUI
+#    qwen4-worker config show     # inspect effective config + VRAM estimate
 ```
 
 ## 2. Strict English Rule (Mandatory & Enforced)

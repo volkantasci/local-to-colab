@@ -1,0 +1,440 @@
+#!/usr/bin/env python3
+"""
+Layered Configuration Resolver, Validator, and Hardware Estimator for Colab Qwen 4.
+
+Precedence (highest -> lowest):
+  1. Explicit CLI flags (`--profile`, `--gpu`, `--quant`, `--ctx-size`, ...)
+  2. `.env` overrides (`COLAB_PROFILE`, `COLAB_GPU`, `COLAB_QUANT`, ...)
+  3. Profile defaults from `config/profiles.yaml`
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+DEFAULT_PROFILES_PATH = ROOT_DIR / "config" / "profiles.yaml"
+DEFAULT_ENV_PATH = ROOT_DIR / ".env"
+
+# Exact verified shard sizes from Hugging Face API (`unsloth/Qwen4-35B-A3B-GGUF`)
+QUANT_CATALOG: dict[str, dict[str, Any]] = {
+    "UD-IQ2_XXS": {"weights_gb": 11.06, "engram_gb": 10.73, "tier_hint": "T4 16GB"},
+    "UD-IQ2_XS": {"weights_gb": 12.06, "engram_gb": 10.73, "tier_hint": "T4 16GB (tight)"},
+    "UD-IQ2_S": {"weights_gb": 13.06, "engram_gb": 10.73, "tier_hint": "16GB+"},
+    "UD-IQ3_XXS": {"weights_gb": 16.03, "engram_gb": 10.73, "tier_hint": "L4 24GB"},
+    "UD-IQ3_S": {"weights_gb": 17.03, "engram_gb": 10.73, "tier_hint": "L4 24GB"},
+    "UD-Q3_K_XL": {"weights_gb": 18.03, "engram_gb": 10.73, "tier_hint": "L4 24GB (fast)"},
+    "UD-IQ4_XS": {"weights_gb": 19.11, "engram_gb": 10.73, "tier_hint": "L4 24GB (recommended)"},
+    "UD-Q4_K_M": {"weights_gb": 22.04, "engram_gb": 10.73, "tier_hint": "A100 40GB"},
+    "UD-Q4_K_XL": {"weights_gb": 23.02, "engram_gb": 10.73, "tier_hint": "A100 40GB"},
+    "UD-Q6_K_XL": {"weights_gb": 28.36, "engram_gb": 20.27, "tier_hint": "A100 40GB"},
+    "UD-Q8_K_XL": {"weights_gb": 37.75, "engram_gb": 20.27, "tier_hint": "A100 80GB / H100"},
+}
+
+GPU_SPECS: dict[str, dict[str, Any]] = {
+    "T4": {"usable_vram_gb": 15.0, "host_ram_gb": 12.7, "bw_gbs": 320, "base_tps": 32, "label": "NVIDIA T4 (16GB)"},
+    "L4": {"usable_vram_gb": 22.5, "host_ram_gb": 53.0, "bw_gbs": 300, "base_tps": 54, "label": "NVIDIA L4 (24GB)"},
+    "A100": {"usable_vram_gb": 40.0, "host_ram_gb": 83.5, "bw_gbs": 1555, "base_tps": 175, "label": "NVIDIA A100 (40GB)"},
+    "A100-80GB": {"usable_vram_gb": 79.0, "host_ram_gb": 167.0, "bw_gbs": 2039, "base_tps": 210, "label": "NVIDIA A100 (80GB)"},
+    "H100": {"usable_vram_gb": 79.0, "host_ram_gb": 167.0, "bw_gbs": 3350, "base_tps": 280, "label": "NVIDIA H100 (80GB)"},
+    "G4": {"usable_vram_gb": 22.5, "host_ram_gb": 53.0, "bw_gbs": 300, "base_tps": 55, "label": "NVIDIA G4"},
+}
+
+PROFILE_DEFAULT_GPU: dict[str, tuple[str, bool]] = {
+    "free-t4-16gb": ("T4", False),
+    "pro-l4-24gb": ("L4", False),
+    "pro-a100-40gb": ("A100", False),
+    "ultra-a100-80gb": ("A100", True),
+}
+
+ALLOWED_GPUS = ("T4", "L4", "A100", "H100", "G4")
+ALLOWED_LAZY_MODES = ("on", "off", "auto")
+ALLOWED_REASONING_EFFORTS = ("low", "high", "xhigh", "off", "auto")
+ALLOWED_KV_TYPES = ("q8_0", "q4_0", "f16")
+
+# Keys managed by `config set` / `config reset` / TUI (never touches secrets or WORKSPACE_DIR)
+OVERRIDE_ENV_KEYS = (
+    "COLAB_PROFILE",
+    "COLAB_GPU",
+    "COLAB_HIGH_MEM",
+    "COLAB_QUANT",
+    "COLAB_CTX_SIZE",
+    "COLAB_PARALLEL",
+    "COLAB_BATCH_SIZE",
+    "COLAB_UBATCH_SIZE",
+    "COLAB_LAZY_MODE",
+    "COLAB_CACHE_KV",
+    "COLAB_ENABLE_MTP",
+    "COLAB_MTP_DRAFT_MAX",
+    "COLAB_REASONING_EFFORT",
+    "COLAB_TEMP",
+    "COLAB_TOP_P",
+    "COLAB_TOP_K",
+    "COLAB_PRESENCE_PENALTY",
+    "COLAB_USE_VLLM",
+    "COLAB_SESSION",
+)
+
+
+@dataclass
+class EffectiveColabConfig:
+    profile: str
+    gpu: str
+    high_mem: bool
+    quant: str
+    ctx_size: int
+    parallel: int
+    batch_size: int
+    ubatch_size: int
+    lazy_mode: str
+    cache_kv: str
+    enable_mtp: bool
+    mtp_draft_max: int
+    reasoning_effort: str
+    temp: float
+    top_p: float
+    top_k: int
+    presence_penalty: float
+    use_vllm: bool
+    session: str = "qwen4-worker"
+    engram_in_vram: bool = False
+    sources: dict[str, str] = field(default_factory=dict)
+
+    def to_env_overrides(self) -> dict[str, str]:
+        return {
+            "COLAB_PROFILE": self.profile,
+            "COLAB_GPU": self.gpu,
+            "COLAB_HIGH_MEM": "1" if self.high_mem else "0",
+            "COLAB_QUANT": self.quant,
+            "COLAB_CTX_SIZE": str(self.ctx_size),
+            "COLAB_PARALLEL": str(self.parallel),
+            "COLAB_BATCH_SIZE": str(self.batch_size),
+            "COLAB_UBATCH_SIZE": str(self.ubatch_size),
+            "COLAB_LAZY_MODE": self.lazy_mode,
+            "COLAB_CACHE_KV": self.cache_kv,
+            "COLAB_ENABLE_MTP": "1" if self.enable_mtp else "0",
+            "COLAB_MTP_DRAFT_MAX": str(self.mtp_draft_max),
+            "COLAB_REASONING_EFFORT": self.reasoning_effort,
+            "COLAB_TEMP": str(self.temp),
+            "COLAB_TOP_P": str(self.top_p),
+            "COLAB_TOP_K": str(self.top_k),
+            "COLAB_PRESENCE_PENALTY": str(self.presence_penalty),
+            "COLAB_USE_VLLM": "1" if self.use_vllm else "0",
+            "COLAB_SESSION": self.session,
+        }
+
+
+def load_profiles(profiles_path: Path = DEFAULT_PROFILES_PATH) -> dict[str, Any]:
+    return yaml.safe_load(profiles_path.read_text(encoding="utf-8"))
+
+
+def load_env_file(env_path: Path = DEFAULT_ENV_PATH) -> dict[str, str]:
+    env: dict[str, str] = {}
+    if not env_path.exists():
+        return env
+    for raw in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        v = v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+            v = v[1:-1]
+        env[k.strip()] = v
+    return env
+
+
+def upsert_env_vars(env_path: Path, updates: dict[str, str]) -> None:
+    if not env_path.exists():
+        example = ROOT_DIR / ".env.example"
+        lines = example.read_text(encoding="utf-8").splitlines() if example.exists() else []
+    else:
+        lines = env_path.read_text(encoding="utf-8").splitlines()
+
+    remaining = dict(updates)
+    new_lines: list[str] = []
+    for line in lines:
+        m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=", line)
+        if m and m.group(1) in remaining:
+            key = m.group(1)
+            new_lines.append(f"{key}={remaining.pop(key)}")
+        else:
+            new_lines.append(line)
+    for k, v in remaining.items():
+        new_lines.append(f"{k}={v}")
+
+    env_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+
+
+def reset_env_overrides(env_path: Path, profile: str | None = None) -> None:
+    """Remove all Colab override keys from .env while preserving secrets, tunnel URL, and WORKSPACE_DIR."""
+    if not env_path.exists():
+        return
+    remove_set = set(OVERRIDE_ENV_KEYS) - {"COLAB_PROFILE"}
+    lines = env_path.read_text(encoding="utf-8").splitlines()
+    out: list[str] = []
+    profile_updated = False
+    for line in lines:
+        m = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=", line)
+        if m:
+            key = m.group(1)
+            if key in remove_set:
+                continue
+            if key == "COLAB_PROFILE" and profile:
+                out.append(f"COLAB_PROFILE={profile}")
+                profile_updated = True
+                continue
+        out.append(line)
+    if profile and not profile_updated:
+        out.append(f"COLAB_PROFILE={profile}")
+    env_path.write_text("\n".join(out) + "\n", encoding="utf-8")
+
+
+def _parse_bool(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    s = str(val).strip().lower()
+    if s in ("1", "true", "yes", "on"):
+        return True
+    if s in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"Invalid boolean value: {val!r}")
+
+
+def resolve_config(
+    *,
+    cli_overrides: dict[str, Any] | None = None,
+    env_path: Path = DEFAULT_ENV_PATH,
+    profiles_path: Path = DEFAULT_PROFILES_PATH,
+    env_dict: dict[str, str] | None = None,
+) -> EffectiveColabConfig:
+    """Resolve effective configuration with strict precedence: CLI > .env > profile defaults."""
+    cli = {k: v for k, v in (cli_overrides or {}).items() if v is not None and v != ""}
+    env = env_dict if env_dict is not None else load_env_file(env_path)
+    cfg = load_profiles(profiles_path)
+    defaults = cfg["defaults"]
+    profiles = cfg["profiles"]
+    sampling = defaults["sampling"]
+    spec_cfg = defaults.get("speculative") or {}
+
+    sources: dict[str, str] = {}
+
+    if "profile" in cli:
+        profile = str(cli["profile"])
+        sources["profile"] = "cli"
+    elif env.get("COLAB_PROFILE"):
+        profile = env["COLAB_PROFILE"]
+        sources["profile"] = ".env"
+    else:
+        profile = str(cfg["default_profile"])
+        sources["profile"] = "profile"
+
+    if profile not in profiles:
+        raise ValueError(f"Unknown profile {profile!r}. Available: {', '.join(profiles.keys())}")
+
+    prof = profiles[profile]
+    prof_gpu, prof_high_mem = PROFILE_DEFAULT_GPU.get(profile, ("L4", False))
+
+    # If user explicitly switched profile on CLI without overriding gpu/quant/ctx/lazy,
+    # prefer the CLI-chosen profile's hardware defaults over stale .env profile-tied overrides!
+    cli_switched_profile = "profile" in cli and cli["profile"] != env.get("COLAB_PROFILE")
+
+    def pick(field_name: str, env_key: str, prof_default: Any, *, tied_to_profile: bool = False) -> Any:
+        if field_name in cli:
+            sources[field_name] = "cli"
+            return cli[field_name]
+        if not (cli_switched_profile and tied_to_profile) and env.get(env_key) not in (None, ""):
+            sources[field_name] = ".env"
+            return env[env_key]
+        sources[field_name] = "profile"
+        return prof_default
+
+    gpu = str(pick("gpu", "COLAB_GPU", prof_gpu, tied_to_profile=True)).upper()
+    high_mem = _parse_bool(pick("high_mem", "COLAB_HIGH_MEM", prof_high_mem, tied_to_profile=True))
+    quant = str(pick("quant", "COLAB_QUANT", prof["quant_dir"], tied_to_profile=True))
+    ctx_size = int(pick("ctx_size", "COLAB_CTX_SIZE", prof["ctx_size"], tied_to_profile=True))
+    parallel = int(pick("parallel", "COLAB_PARALLEL", prof["parallel"], tied_to_profile=True))
+    batch_size = int(pick("batch_size", "COLAB_BATCH_SIZE", prof.get("batch_size", 2048), tied_to_profile=True))
+    ubatch_size = int(pick("ubatch_size", "COLAB_UBATCH_SIZE", prof.get("ubatch_size", 1024), tied_to_profile=True))
+    lazy_mode = str(pick("lazy_mode", "COLAB_LAZY_MODE", prof["lazy_mode"], tied_to_profile=True)).lower()
+    cache_kv = str(pick("cache_kv", "COLAB_CACHE_KV", prof["cache_type_k"], tied_to_profile=True)).lower()
+    enable_mtp = _parse_bool(pick("enable_mtp", "COLAB_ENABLE_MTP", spec_cfg.get("enabled", True)))
+    mtp_draft_max = int(pick("mtp_draft_max", "COLAB_MTP_DRAFT_MAX", prof.get("spec_draft_n_max", spec_cfg.get("draft_n_max", 3))))
+    reasoning_effort = str(pick("reasoning_effort", "COLAB_REASONING_EFFORT", defaults.get("reasoning_effort", "low"))).lower()
+    temp = float(pick("temp", "COLAB_TEMP", sampling["temperature"]))
+    top_p = float(pick("top_p", "COLAB_TOP_P", sampling["top_p"]))
+    top_k = int(pick("top_k", "COLAB_TOP_K", sampling["top_k"]))
+    presence_penalty = float(pick("presence_penalty", "COLAB_PRESENCE_PENALTY", sampling["presence_penalty"]))
+    use_vllm = _parse_bool(pick("use_vllm", "COLAB_USE_VLLM", False, tied_to_profile=True))
+    session = str(pick("session", "COLAB_SESSION", "qwen4-worker"))
+
+    engram_in_vram = len(prof.get("override_tensors", [])) == 0 and (gpu in ("H100",) or (gpu == "A100" and high_mem))
+
+    resolved = EffectiveColabConfig(
+        profile=profile,
+        gpu=gpu,
+        high_mem=high_mem,
+        quant=quant,
+        ctx_size=ctx_size,
+        parallel=parallel,
+        batch_size=batch_size,
+        ubatch_size=ubatch_size,
+        lazy_mode=lazy_mode,
+        cache_kv=cache_kv,
+        enable_mtp=enable_mtp,
+        mtp_draft_max=mtp_draft_max,
+        reasoning_effort=reasoning_effort,
+        temp=temp,
+        top_p=top_p,
+        top_k=top_k,
+        presence_penalty=presence_penalty,
+        use_vllm=use_vllm,
+        session=session,
+        engram_in_vram=engram_in_vram,
+        sources=sources,
+    )
+    validate_config(resolved)
+    return resolved
+
+
+def validate_config(cfg: EffectiveColabConfig) -> None:
+    if cfg.gpu not in ALLOWED_GPUS:
+        raise ValueError(f"Invalid GPU {cfg.gpu!r}. Choose from: {', '.join(ALLOWED_GPUS)}")
+    if not cfg.use_vllm and cfg.quant not in QUANT_CATALOG:
+        raise ValueError(f"Invalid quant {cfg.quant!r}. Choose from: {', '.join(QUANT_CATALOG.keys())}")
+    if cfg.ctx_size < 4096 or cfg.ctx_size > 1048576:
+        raise ValueError(f"ctx_size must be between 4096 and 1048576, got {cfg.ctx_size}")
+    if cfg.parallel < 1 or cfg.parallel > 8:
+        raise ValueError(f"parallel must be between 1 and 8, got {cfg.parallel}")
+    if cfg.batch_size < 128 or cfg.ubatch_size < 64 or cfg.ubatch_size > cfg.batch_size:
+        raise ValueError(f"Invalid batch/ubatch sizes: batch={cfg.batch_size}, ubatch={cfg.ubatch_size}")
+    if cfg.lazy_mode not in ALLOWED_LAZY_MODES:
+        raise ValueError(f"Invalid lazy_mode {cfg.lazy_mode!r}. Choose from: {', '.join(ALLOWED_LAZY_MODES)}")
+    if cfg.cache_kv not in ALLOWED_KV_TYPES:
+        raise ValueError(f"Invalid cache_kv {cfg.cache_kv!r}. Choose from: {', '.join(ALLOWED_KV_TYPES)}")
+    if cfg.mtp_draft_max < 1 or cfg.mtp_draft_max > 8:
+        raise ValueError(f"mtp_draft_max must be between 1 and 8, got {cfg.mtp_draft_max}")
+    if cfg.reasoning_effort not in ALLOWED_REASONING_EFFORTS:
+        raise ValueError(
+            f"Invalid reasoning_effort {cfg.reasoning_effort!r}. Choose from: {', '.join(ALLOWED_REASONING_EFFORTS)}"
+        )
+    if not (0.0 <= cfg.temp <= 2.0):
+        raise ValueError(f"temp must be between 0.0 and 2.0, got {cfg.temp}")
+    if not (0.0 < cfg.top_p <= 1.0):
+        raise ValueError(f"top_p must be in (0.0, 1.0], got {cfg.top_p}")
+    if cfg.top_k < 0:
+        raise ValueError(f"top_k must be >= 0, got {cfg.top_k}")
+    if not (-2.0 <= cfg.presence_penalty <= 2.0):
+        raise ValueError(f"presence_penalty must be in [-2.0, 2.0], got {cfg.presence_penalty}")
+
+
+def estimate_vram_and_speed(cfg: EffectiveColabConfig) -> dict[str, Any]:
+    """
+    Estimate VRAM footprint and decode speed calibrated against live NVIDIA L4 telemetry
+    (UD-IQ4_XS 19.11 GB + 64K q8_0 KV + CUDA graph overhead measured at 19.66 GiB / 20,132 MiB).
+    """
+    gpu_key = "A100-80GB" if (cfg.gpu == "A100" and (cfg.high_mem or cfg.profile == "ultra-a100-80gb")) else cfg.gpu
+    spec = GPU_SPECS.get(gpu_key, GPU_SPECS["L4"])
+    usable_vram = float(spec["usable_vram_gb"])
+    host_ram = float(spec["host_ram_gb"])
+
+    if cfg.use_vllm:
+        est_vram = 56.03 + (cfg.ctx_size / 65536.0) * 1.4 + 3.0
+        engram_gb = 0.0
+    else:
+        q = QUANT_CATALOG.get(cfg.quant, QUANT_CATALOG["UD-IQ4_XS"])
+        weights_gb = float(q["weights_gb"])
+        engram_gb = float(q["engram_gb"])
+        kv_mult = {"q4_0": 0.55, "q8_0": 1.0, "f16": 1.85}.get(cfg.cache_kv, 1.0)
+        # Hybrid Gated DeltaNet + 10-layer QSA keeps KV cache compact (~0.65 GB per 64K at q8_0)
+        kv_gb = (cfg.ctx_size / 65536.0) * 0.65 * kv_mult
+        compute_buf_gb = 0.55 + (cfg.ubatch_size / 2048.0) * 0.25
+        est_vram = weights_gb + kv_gb + compute_buf_gb
+        if cfg.engram_in_vram:
+            est_vram += engram_gb
+
+    headroom = round(usable_vram - est_vram, 2)
+    if headroom < 0.3:
+        status = "OOM_RISK"
+    elif headroom < 1.5:
+        status = "TIGHT"
+    else:
+        status = "SAFE"
+
+    ram_warning = ""
+    if not cfg.use_vllm and not cfg.engram_in_vram and cfg.lazy_mode == "off" and engram_gb + 2.5 > host_ram:
+        ram_warning = f"lazy_mode=off may exceed {host_ram:.1f} GB host RAM; use lazy_mode=on on {cfg.gpu}"
+
+    base_tps = float(spec["base_tps"])
+    if not cfg.use_vllm:
+        q_w = float(QUANT_CATALOG.get(cfg.quant, QUANT_CATALOG["UD-IQ4_XS"])["weights_gb"])
+        # Smaller quants transfer slightly fewer active bytes per token
+        quant_factor = max(0.75, min(1.22, 19.11 / max(10.0, q_w)))
+        base_tps *= quant_factor
+        if cfg.enable_mtp:
+            mtp_factor = 1.48 if cfg.mtp_draft_max >= 3 else 1.35
+            est_tps_low = int(round(base_tps * (mtp_factor - 0.1)))
+            est_tps_high = int(round(base_tps * (mtp_factor + 0.18)))
+        else:
+            est_tps_low = int(round(base_tps * 0.9))
+            est_tps_high = int(round(base_tps * 1.08))
+    else:
+        est_tps_low = int(round(base_tps * 0.95))
+        est_tps_high = int(round(base_tps * 1.25))
+
+    return {
+        "gpu_label": spec["label"],
+        "usable_vram_gb": usable_vram,
+        "estimated_vram_gb": round(est_vram, 2),
+        "headroom_gb": headroom,
+        "status": status,
+        "ram_warning": ram_warning,
+        "est_tps_range": f"{est_tps_low}-{est_tps_high} tok/s",
+    }
+
+
+def build_cli_preview(cfg: EffectiveColabConfig) -> str:
+    """Build a crisp, runnable `qwen4-worker up ...` CLI command representing this config."""
+    parts = ["qwen4-worker", "up", "--profile", cfg.profile]
+    prof_gpu, prof_hm = PROFILE_DEFAULT_GPU.get(cfg.profile, ("L4", False))
+    profiles = load_profiles()["profiles"]
+    prof = profiles[cfg.profile]
+
+    if cfg.gpu != prof_gpu:
+        parts.extend(["--gpu", cfg.gpu])
+    if cfg.high_mem != prof_hm:
+        parts.append("--high-mem" if cfg.high_mem else "--no-high-mem")
+    if cfg.use_vllm:
+        parts.append("--use-vllm")
+    elif cfg.quant != prof["quant_dir"]:
+        parts.extend(["--quant", cfg.quant])
+    if cfg.ctx_size != prof["ctx_size"]:
+        parts.extend(["--ctx-size", str(cfg.ctx_size)])
+    if cfg.parallel != prof["parallel"]:
+        parts.extend(["--parallel", str(cfg.parallel)])
+    if cfg.lazy_mode != prof["lazy_mode"]:
+        parts.extend(["--lazy-mode", cfg.lazy_mode])
+    if cfg.cache_kv != prof["cache_type_k"]:
+        parts.extend(["--cache-kv", cfg.cache_kv])
+    if cfg.batch_size != prof.get("batch_size", 2048):
+        parts.extend(["--batch-size", str(cfg.batch_size)])
+    if cfg.ubatch_size != prof.get("ubatch_size", 1024):
+        parts.extend(["--ubatch-size", str(cfg.ubatch_size)])
+    if not cfg.enable_mtp:
+        parts.append("--no-mtp")
+    elif cfg.mtp_draft_max != int(prof.get("spec_draft_n_max", 3)):
+        parts.extend(["--mtp-draft-max", str(cfg.mtp_draft_max)])
+    if cfg.reasoning_effort != "low":
+        parts.extend(["--reasoning", cfg.reasoning_effort])
+    if cfg.temp != 1.0:
+        parts.extend(["--temp", str(cfg.temp)])
+    if cfg.presence_penalty != 0.0:
+        parts.extend(["--presence-penalty", str(cfg.presence_penalty)])
+    if cfg.session != "qwen4-worker":
+        parts.extend(["--session", cfg.session])
+    return " ".join(parts)
