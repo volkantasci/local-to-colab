@@ -1,0 +1,354 @@
+#!/usr/bin/env python3
+"""
+Headless Remote Bootstrap Script executed inside a Google Colab VM via `colab exec`.
+
+Reads configuration from environment variables (passed via `colab exec --env`):
+  - PROFILE            : profile name from /content/qwen4_runtime/profiles.yaml
+  - COLAB_API_KEY      : strong Bearer / x-api-key secret (>= 16 chars)
+  - USE_VLLM           : "1" to use vLLM FP8 on ultra-a100-80gb (optional)
+  - HF_TOKEN           : optional Hugging Face token
+  - LLAMA_CPP_RELEASE  : optional llama.cpp release tag override
+
+Starts `llama-server` (or `vLLM`), `auth_compat_proxy.py`, and `cloudflared` as detached
+background sessions (`start_new_session=True`), verifies health and HTTP 401 auth rejection,
+and prints a structured `QWEN4_READY_JSON={...}` line for the host orchestrator.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tarfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+WORK_DIR = Path("/content/qwen4_runtime")
+LOGS_DIR = WORK_DIR / "logs"
+BIN_DIR = WORK_DIR / "bin"
+MODELS_DIR = Path(os.environ.get("MODELS_DIR", "/content/qwen4_models"))
+PROFILES_PATH = WORK_DIR / "profiles.yaml"
+PROXY_SCRIPT = WORK_DIR / "auth_compat_proxy.py"
+
+for d in (WORK_DIR, LOGS_DIR, BIN_DIR, MODELS_DIR):
+    d.mkdir(parents=True, exist_ok=True)
+
+
+def pick_free_port(host: str, preferred: int) -> int:
+    for p in (preferred, *range(preferred + 10, preferred + 100)):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind((host, p))
+                return p
+            except OSError:
+                continue
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind((host, 0))
+        return int(s.getsockname()[1])
+
+
+def download_file(url: str, dest: Path) -> None:
+    if dest.exists() and dest.stat().st_size > 0:
+        print(f"[bootstrap] Using cached {dest.name}", flush=True)
+        return
+    print(f"[bootstrap] Downloading {dest.name} ...", flush=True)
+    req = urllib.request.Request(url, headers={"User-Agent": "local-to-colab-bootstrap/1.0"})
+    with urllib.request.urlopen(req, timeout=180) as resp, dest.open("wb") as fh:
+        shutil.copyfileobj(resp, fh)
+
+
+def detect_gpu() -> tuple[str, float]:
+    out = subprocess.check_output(
+        ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+        text=True,
+    ).strip()
+    name, mem_mib = [p.strip() for p in out.splitlines()[0].split(",", 1)]
+    return name, round(float(mem_mib) / 1024.0, 2)
+
+
+def main() -> int:
+    profile_name = os.environ.get("PROFILE", "pro-l4-24gb").strip()
+    api_key = os.environ.get("COLAB_API_KEY", "").strip()
+    use_vllm = os.environ.get("USE_VLLM", "0").strip() == "1"
+    hf_token = os.environ.get("HF_TOKEN", "").strip()
+    release_override = os.environ.get("LLAMA_CPP_RELEASE", "").strip()
+
+    if len(api_key) < 16:
+        raise RuntimeError("COLAB_API_KEY env var must be >= 16 chars.")
+    if not PROFILES_PATH.exists() or not PROXY_SCRIPT.exists():
+        raise FileNotFoundError(
+            f"Missing uploaded runtime files in {WORK_DIR}. Expected profiles.yaml and auth_compat_proxy.py."
+        )
+
+    gpu_name, vram_gb = detect_gpu()
+    print(f"[bootstrap] GPU detected: {gpu_name} ({vram_gb:.2f} GB VRAM)", flush=True)
+
+    # Install Python dependencies cleanly
+    pkgs = ["fastapi", "uvicorn", "httpx", "pyyaml", "huggingface_hub", "hf_transfer"]
+    if use_vllm:
+        pkgs.append("vllm")
+    print(f"[bootstrap] Ensuring Python packages: {', '.join(pkgs)}", flush=True)
+    if shutil.which("uv"):
+        subprocess.check_call(["uv", "pip", "install", "--system", "-q", *pkgs])
+    else:
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *pkgs])
+
+    import yaml
+    from huggingface_hub import snapshot_download
+
+    os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+    cfg = yaml.safe_load(PROFILES_PATH.read_text(encoding="utf-8"))
+    defaults = cfg["defaults"]
+    if profile_name not in cfg["profiles"]:
+        raise ValueError(f"Unknown profile '{profile_name}'. Available: {list(cfg['profiles'].keys())}")
+    prof = cfg["profiles"][profile_name]
+    served_model = str(defaults["served_model_name"])
+
+    print(f"[bootstrap] Profile: {profile_name} ({prof['description']})", flush=True)
+    if vram_gb + 0.5 < float(prof["min_vram_gb"]):
+        raise RuntimeError(
+            f"Profile '{profile_name}' requires >= {prof['min_vram_gb']} GB VRAM, "
+            f"but runtime has {vram_gb:.2f} GB ({gpu_name})."
+        )
+
+    # Download cloudflared
+    cf_bin = BIN_DIR / "cloudflared"
+    download_file(
+        "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64",
+        cf_bin,
+    )
+    cf_bin.chmod(0o755)
+
+    # Clean up any prior background server processes
+    for pat in ("llama-server", "auth_compat_proxy.py", "cloudflared", "vllm.entrypoints"):
+        subprocess.run(["pkill", "-f", pat], stderr=subprocess.DEVNULL)
+    time.sleep(2)
+
+    backend_host = str(defaults["backend_host"])
+    backend_port = pick_free_port(backend_host, int(defaults["backend_port"]))
+    proxy_host = str(defaults["proxy_host"])
+    proxy_port = pick_free_port(proxy_host, int(defaults["proxy_port"]))
+    if proxy_port == backend_port:
+        proxy_port = pick_free_port(proxy_host, backend_port + 1)
+    print(f"[bootstrap] Ports selected -> backend={backend_host}:{backend_port}, proxy={proxy_host}:{proxy_port}", flush=True)
+
+    backend_env = os.environ.copy()
+    sampling = defaults["sampling"]
+
+    if use_vllm:
+        vcfg = prof.get("vllm_alternative")
+        if not vcfg:
+            raise ValueError(f"Profile '{profile_name}' has no vllm_alternative section.")
+        backend_cmd = [
+            sys.executable, "-m", "vllm.entrypoints.openai.api_server",
+            "--model", str(vcfg["hf_repo"]),
+            "--served-model-name", served_model,
+            "--host", backend_host,
+            "--port", str(backend_port),
+            "--api-key", api_key,
+            "--max-model-len", str(vcfg["max_model_len"]),
+            "--gpu-memory-utilization", str(vcfg["gpu_memory_utilization"]),
+            *[str(a) for a in vcfg.get("extra_args", [])],
+        ]
+        engine_label = "vllm"
+    else:
+        release_tag = release_override or str(defaults["llama_cpp_release"])
+        cuda_variant = str(defaults["llama_cpp_cuda_variant"])
+        llama_dir = BIN_DIR / f"llama-{release_tag}"
+        llama_dir.mkdir(parents=True, exist_ok=True)
+        base_url = f"https://github.com/ggml-org/llama.cpp/releases/download/{release_tag}"
+        for archive in (
+            f"llama-{release_tag}-bin-{cuda_variant}.tar.gz",
+            f"cudart-llama-{release_tag}-bin-{cuda_variant}.tar.gz",
+        ):
+            tar_path = BIN_DIR / archive
+            download_file(f"{base_url}/{archive}", tar_path)
+            if not list(llama_dir.rglob("llama-server")) or "cudart" in archive:
+                with tarfile.open(tar_path, "r:gz") as tf:
+                    tf.extractall(llama_dir)
+
+        server_matches = list(llama_dir.rglob("llama-server"))
+        if not server_matches:
+            raise RuntimeError(f"llama-server not found under {llama_dir}")
+        server_bin = server_matches[0]
+        server_bin.chmod(0o755)
+        lib_dirs = sorted({str(p.parent) for p in llama_dir.rglob("*.so*")})
+        if str(server_bin.parent) not in lib_dirs:
+            lib_dirs.insert(0, str(server_bin.parent))
+        backend_env["LD_LIBRARY_PATH"] = ":".join(lib_dirs + [backend_env.get("LD_LIBRARY_PATH", "")])
+
+        repo_id = str(prof["hf_repo"])
+        target_dir = MODELS_DIR / repo_id.replace("/", "__")
+        print(f"[bootstrap] Fetching {repo_id} ({prof['allow_patterns']}) ...", flush=True)
+        snapshot_download(
+            repo_id=repo_id,
+            local_dir=str(target_dir),
+            allow_patterns=prof["allow_patterns"],
+            token=hf_token or None,
+        )
+        primary_path = target_dir / str(prof["primary_file"])
+        if not primary_path.exists():
+            raise FileNotFoundError(f"Primary GGUF shard missing: {primary_path}")
+
+        backend_cmd = [
+            str(server_bin),
+            "--model", str(primary_path),
+            "--alias", served_model,
+            "--host", backend_host,
+            "--port", str(backend_port),
+            "--api-key", api_key,
+            "--ctx-size", str(prof["ctx_size"]),
+            "--n-gpu-layers", str(prof["n_gpu_layers"]),
+            "--parallel", str(prof["parallel"]),
+            "--load-mode", str(prof["load_mode"]),
+            "--lazy-mode", str(prof["lazy_mode"]),
+            "--flash-attn", str(prof["flash_attn"]),
+            "--cache-type-k", str(prof["cache_type_k"]),
+            "--cache-type-v", str(prof["cache_type_v"]),
+            "--fit", str(prof["fit"]),
+            "--jinja",
+            "--reasoning", str(prof["reasoning"]),
+            "--reasoning-format", str(prof["reasoning_format"]),
+            "--temp", str(sampling["temperature"]),
+            "--top-p", str(sampling["top_p"]),
+            "--top-k", str(sampling["top_k"]),
+            "--min-p", str(sampling["min_p"]),
+            "--presence-penalty", str(sampling["presence_penalty"]),
+        ]
+        for ot in prof.get("override_tensors", []):
+            backend_cmd.extend(["-ot", str(ot)])
+        for extra in prof.get("extra_args", []):
+            backend_cmd.append(str(extra))
+        engine_label = "llama_cpp"
+
+    backend_log = LOGS_DIR / "backend.log"
+    backend_proc = subprocess.Popen(
+        backend_cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=backend_log.open("w", encoding="utf-8"),
+        stderr=subprocess.STDOUT,
+        env=backend_env,
+        start_new_session=True,
+    )
+    print(f"[bootstrap] Started {engine_label} (pid={backend_proc.pid}); loading model ...", flush=True)
+
+    deadline = time.monotonic() + 600
+    while time.monotonic() < deadline:
+        if backend_proc.poll() is not None:
+            print(backend_log.read_text(encoding="utf-8", errors="ignore")[-4000:], flush=True)
+            raise RuntimeError(f"Backend exited early with code {backend_proc.returncode}")
+        try:
+            req = urllib.request.Request(
+                f"http://{backend_host}:{backend_port}/health",
+                headers={"Authorization": f"Bearer {api_key}", "x-api-key": api_key},
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                if resp.status == 200:
+                    break
+        except Exception:
+            pass
+        time.sleep(3)
+    else:
+        print(backend_log.read_text(encoding="utf-8", errors="ignore")[-4000:], flush=True)
+        raise TimeoutError("Timed out waiting for inference backend readiness.")
+    print("[bootstrap] Inference backend is READY!", flush=True)
+
+    proxy_env = os.environ.copy()
+    proxy_env.update(
+        {
+            "UPSTREAM_BASE_URL": f"http://{backend_host}:{backend_port}",
+            "UPSTREAM_API_KEY": api_key,
+            "PROXY_API_KEY": api_key,
+            "SERVED_MODEL_NAME": served_model,
+            "ACTIVE_PROFILE": profile_name,
+            "ACTIVE_ENGINE": engine_label,
+            "PROXY_HOST": proxy_host,
+            "PROXY_PORT": str(proxy_port),
+        }
+    )
+    proxy_log = LOGS_DIR / "proxy.log"
+    proxy_proc = subprocess.Popen(
+        [sys.executable, str(PROXY_SCRIPT)],
+        stdin=subprocess.DEVNULL,
+        stdout=proxy_log.open("w", encoding="utf-8"),
+        stderr=subprocess.STDOUT,
+        env=proxy_env,
+        start_new_session=True,
+    )
+
+    for _ in range(30):
+        if proxy_proc.poll() is not None:
+            print(proxy_log.read_text(encoding="utf-8", errors="ignore")[-2000:], flush=True)
+            raise RuntimeError(f"Proxy exited early with code {proxy_proc.returncode}")
+        try:
+            req = urllib.request.Request(
+                f"http://{proxy_host}:{proxy_port}/health",
+                headers={"Authorization": f"Bearer {api_key}"},
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                if resp.status == 200:
+                    print("[bootstrap] Auth proxy ready:", resp.read().decode("utf-8"), flush=True)
+                    break
+        except Exception:
+            time.sleep(1)
+    else:
+        raise TimeoutError("Timed out waiting for auth proxy.")
+
+    # Verify HTTP 401 unauthenticated rejection before opening tunnel
+    try:
+        urllib.request.urlopen(f"http://{proxy_host}:{proxy_port}/health", timeout=5)
+        raise RuntimeError("SECURITY CHECK FAILED: /health succeeded without API key!")
+    except urllib.error.HTTPError as e:
+        if e.code != 401:
+            raise RuntimeError(f"Expected 401 without key, got {e.code}")
+    print("[bootstrap] Security check PASSED: unauthenticated requests rejected (HTTP 401).", flush=True)
+
+    cf_log = LOGS_DIR / "cloudflared.log"
+    cf_proc = subprocess.Popen(
+        [str(cf_bin), "tunnel", "--no-autoupdate", "--url", f"http://{proxy_host}:{proxy_port}"],
+        stdin=subprocess.DEVNULL,
+        stdout=cf_log.open("w", encoding="utf-8"),
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+    )
+    public_url = ""
+    pat = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
+    for _ in range(60):
+        if cf_proc.poll() is not None:
+            print(cf_log.read_text(encoding="utf-8", errors="ignore")[-2000:], flush=True)
+            raise RuntimeError(f"cloudflared exited early with code {cf_proc.returncode}")
+        m = pat.search(cf_log.read_text(encoding="utf-8", errors="ignore"))
+        if m:
+            public_url = m.group(0)
+            break
+        time.sleep(1)
+    if not public_url:
+        raise TimeoutError("Timed out extracting Cloudflare tunnel URL.")
+
+    payload = {
+        "profile": profile_name,
+        "base_url": public_url,
+        "served_model": served_model,
+        "backend_port": backend_port,
+        "proxy_port": proxy_port,
+        "engine": engine_label,
+        "gpu": gpu_name,
+        "vram_gb": vram_gb,
+        "pids": {
+            "backend": backend_proc.pid,
+            "proxy": proxy_proc.pid,
+            "cloudflared": cf_proc.pid,
+        },
+    }
+    print("QWEN4_READY_JSON=" + json.dumps(payload), flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

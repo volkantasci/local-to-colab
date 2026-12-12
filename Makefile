@@ -1,10 +1,12 @@
-.PHONY: help check-env build up down restart status health shell logs smoke-test dispatch rebuild-notebook
+.PHONY: help check-env build up down restart status health shell logs smoke-test dispatch rebuild-notebook colab-up colab-status colab-logs colab-down test
 
 WORKER := ./scripts/worker.sh
+PYTHON := $(if $(wildcard .venv/bin/python),.venv/bin/python,python3)
 
 help:
 	@echo "Local-to-Colab Hybrid AI Coding Orchestrator"
 	@echo "  make check-env          Verify local tools, rootless Podman, and auth"
+	@echo "  make test               Run local orchestrator unit tests"
 	@echo "  make build              Build the persistent rootless Podman worker image"
 	@echo "  make up                 Start the persistent worker container"
 	@echo "  make down               Stop and remove the worker container"
@@ -13,12 +15,19 @@ help:
 	@echo "  make health             Verify Podman worker + Colab Qwen 4 /health"
 	@echo "  make shell              Attach interactive bash shell inside worker container"
 	@echo "  make logs               Show worker container logs"
+	@echo "  make colab-up           Auto-provision Colab GPU, boot Qwen 4 & sync .env (google-colab-cli)"
+	@echo "  make colab-status       Check remote Colab session & worker health"
+	@echo "  make colab-logs         Tail remote Colab backend/proxy/tunnel logs"
+	@echo "  make colab-down         Stop & release the remote Colab GPU VM"
 	@echo "  make smoke-test         Run Phase 4 auth, SSE streaming & tool-calling tests"
 	@echo "  make rebuild-notebook   Regenerate colab/qwen4_colab_server.ipynb from source"
 	@echo "  make dispatch TASK='...' [WORKDIR=.] [TEST_CMD='...']"
 
 check-env:
 	@./scripts/check_env.sh
+
+test:
+	@$(PYTHON) -m pytest -q tests/test_orchestrator.py
 
 build:
 	@$(WORKER) build
@@ -44,12 +53,24 @@ shell:
 logs:
 	@$(WORKER) logs
 
+colab-up:
+	@$(PYTHON) ./scripts/colab_remote.py up $(if $(PROFILE),--profile "$(PROFILE)",)
+
+colab-status:
+	@$(PYTHON) ./scripts/colab_remote.py status
+
+colab-logs:
+	@$(PYTHON) ./scripts/colab_remote.py logs
+
+colab-down:
+	@$(PYTHON) ./scripts/colab_remote.py down
+
 smoke-test:
-	@python3 ./scripts/smoke_test.py
+	@$(PYTHON) ./scripts/smoke_test.py
 
 rebuild-notebook:
-	@python3 ./scripts/build_notebook.py
+	@$(PYTHON) ./scripts/build_notebook.py
 
 dispatch:
 	@test -n "$(TASK)" || (echo "Usage: make dispatch TASK='Clear English work order...' [WORKDIR=.] [TEST_CMD='pytest -q']"; exit 2)
-	@python3 ./scripts/dispatch.py --task "$(TASK)" --workdir "$(or $(WORKDIR),.)" $(if $(TEST_CMD),--test-cmd "$(TEST_CMD)",) $(if $(TASK_NAME),--task-name "$(TASK_NAME)",)
+	@$(PYTHON) ./scripts/dispatch.py --task "$(TASK)" --workdir "$(or $(WORKDIR),.)" $(if $(TEST_CMD),--test-cmd "$(TEST_CMD)",) $(if $(TASK_NAME),--task-name "$(TASK_NAME)",)

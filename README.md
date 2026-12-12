@@ -23,7 +23,8 @@ Production-grade **Supervisor -> Worker** coding orchestration connecting any ho
 ## Quick Start
 
 ```bash
-# 1. Verify local tools & rootless Podman
+# 1. Verify local tools, .venv, rootless Podman & auth
+uv sync --extra dev
 make check-env
 
 # 2. Copy .env template and build/start the persistent worker
@@ -32,8 +33,15 @@ make build
 make up
 make status
 
-# 3. Upload colab/qwen4_colab_server.ipynb to Google Colab, select GPU (e.g. L4), Run All,
-#    and copy the printed COLAB_API_BASE_URL & COLAB_API_KEY into .env, then:
+# 3A. RECOMMENDED (Zero-touch CLI automation via google-colab-cli):
+#     uv tool install google-colab-cli
+#     colab sessions          # one-time Google OAuth consent
+#     make colab-up           # provisions GPU, boots Qwen 4, updates .env & restarts worker!
+#     # When done: make colab-down (stops VM & saves Colab compute units)
+
+# 3B. ALTERNATIVE (Manual Colab browser notebook):
+#     Upload colab/qwen4_colab_server.ipynb to Google Colab, select GPU (e.g. L4), Run All,
+#     copy COLAB_API_BASE_URL & COLAB_API_KEY into .env, then run:
 make restart
 make health
 

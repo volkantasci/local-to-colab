@@ -203,7 +203,11 @@ cmd_exec() {
 }
 
 cmd_dispatch() {
-  exec python3 "${ROOT_DIR}/scripts/dispatch.py" "$@"
+  local py="python3"
+  if [ -x "${ROOT_DIR}/.venv/bin/python" ]; then
+    py="${ROOT_DIR}/.venv/bin/python"
+  fi
+  exec "${py}" "${ROOT_DIR}/scripts/dispatch.py" "$@"
 }
 
 usage() {

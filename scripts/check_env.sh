@@ -15,14 +15,23 @@ done
 echo "=== Rootless Podman Check ==="
 podman info --format '  rootless={{.Host.Security.Rootless}} graph={{.Store.GraphDriverName}} net={{.Host.NetworkBackend}}'
 
-echo "=== Supervisor CLIs ==="
-for cli in agy claude opencode; do
+echo "=== Supervisor & Colab CLIs ==="
+export PATH="${HOME}/.local/bin:${PATH}"
+for cli in agy claude opencode colab; do
   if command -v "${cli}" >/dev/null 2>&1; then
-    printf "  [OK] %-10s %s\n" "${cli}" "$("${cli}" --version 2>&1 | head -n 1)"
+    ver="$("${cli}" --version 2>&1 | head -n 1 || "${cli}" version 2>&1 | head -n 1 || echo 'installed')"
+    printf "  [OK] %-10s %s\n" "${cli}" "${ver}"
   else
     printf "  [OPT] %-10s not installed\n" "${cli}"
   fi
 done
+
+echo "=== Local Python .venv ==="
+if [ -x "${ROOT_DIR}/.venv/bin/python" ]; then
+  echo "  [OK] .venv ready ($("${ROOT_DIR}/.venv/bin/python" --version))"
+else
+  echo "  [OPT] .venv not created (run: uv sync --extra dev)"
+fi
 
 echo "=== Antigravity CLI Auth Status ==="
 if command -v agy >/dev/null 2>&1; then
