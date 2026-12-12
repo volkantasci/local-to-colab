@@ -1,0 +1,27 @@
+# Portable Podman Compose configuration (optional; `./scripts/worker.sh` works natively without podman-compose)
+services:
+  claude-worker:
+    build:
+      context: .
+      dockerfile: Containerfile
+    image: ${WORKER_IMAGE_NAME:-localhost/local-to-colab-worker:latest}
+    container_name: ${WORKER_CONTAINER_NAME:-qwen4-claude-worker}
+    userns_mode: keep-id
+    init: true
+    restart: unless-stopped
+    working_dir: /workspace
+    env_file:
+      - ../.env
+    environment:
+      ANTHROPIC_BASE_URL: ${COLAB_API_BASE_URL:-http://127.0.0.1:8080}
+      ANTHROPIC_AUTH_TOKEN: ${COLAB_API_KEY:-placeholder}
+      ANTHROPIC_API_KEY: ${COLAB_API_KEY:-placeholder}
+      ANTHROPIC_MODEL: ${COLAB_SERVED_MODEL:-qwen4-35b-a3b}
+      ANTHROPIC_DEFAULT_OPUS_MODEL: ${COLAB_SERVED_MODEL:-qwen4-35b-a3b}
+      ANTHROPIC_DEFAULT_SONNET_MODEL: ${COLAB_SERVED_MODEL:-qwen4-35b-a3b}
+      ANTHROPIC_DEFAULT_HAIKU_MODEL: ${COLAB_SERVED_MODEL:-qwen4-35b-a3b}
+      CLAUDE_CODE_SUBAGENT_MODEL: ${COLAB_SERVED_MODEL:-qwen4-35b-a3b}
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
+      CLAUDE_CODE_ATTRIBUTION_HEADER: "0"
+    volumes:
+      - ${WORKSPACE_DIR:-..}:/workspace

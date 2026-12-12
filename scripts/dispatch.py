@@ -1,0 +1,603 @@
+#!/usr/bin/env python3
+"""
+Supervisor -> Podman Claude Code CLI (Colab Qwen 4) Headless Task Dispatcher.
+
+Responsibilities:
+  1. Enforce the Strict English Rule on all work orders sent from any Supervisor agent
+     (Antigravity CLI, Claude Code CLI, OpenCode CLI, or human operator).
+  2. Capture pre-dispatch repository git state so changed & newly created files are isolated.
+  3. Execute the task non-interactively inside the persistent rootless Podman worker
+     container via `podman exec ... claude --bare -p --output-format json`.
+  4. Optionally run a verification test command inside the container after the worker exits.
+  5. Automatically generate a complete Supervisor Audit Bundle under `audit_logs/<run_id>/`:
+       - work_order.en.md
+       - worker_response.json
+       - changed_files.json
+       - changes.diff  (git diff + unified diff of newly created files)
+       - test_output.txt
+       - audit_report.json
+       - audit_report.md (with mandatory Supervisor Final Audit Gate checklist)
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import difflib
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import unicodedata
+from pathlib import Path
+from typing import Any
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+AUDIT_ROOT = ROOT_DIR / "audit_logs"
+
+# High-confidence non-English prose words (checked ONLY outside code blocks & paths)
+NON_ENGLISH_STOPWORDS = {
+    # Turkish
+    "ve", "veya", "icin", "için", "olsun", "yap", "ekle", "duzelt", "düzelt",
+    "dosya", "dosyayi", "dosyayı", "yaz", "olustur", "oluştur", "calistir", "çalıştır",
+    "lutfen", "lütfen", "sonra", "olarak", "gibi", "degil", "değil", "gore", "göre",
+    "hata", "kontrol", "bunu", "su", "şu", "bir", "bu", "ile", "kadar",
+    # Spanish / Portuguese / French / German
+    "por", "para", "con", "una", "esto", "archivo", "crear", "corregir", "despues",
+    "avec", "pour", "dans", "fichier", "creer", "corriger", "veuillez",
+    "und", "oder", "bitte", "datei", "erstellen", "pruefen", "prüfen", "nicht",
+}
+
+WORKER_SYSTEM_PROMPT = (
+    "You are an autonomous software engineering WORKER executing a scoped English work order "
+    "from a Supervisor agent inside a persistent container at /workspace. "
+    "Follow these strict engineering rules:\n"
+    "1. Implement ONLY what is specified in the work order; do not make unrelated edits.\n"
+    "2. Use your file and shell tools directly to read, write, edit, and verify code.\n"
+    "3. Run the verification/test commands requested in the work order before finishing.\n"
+    "4. Keep all code, comments, commit messages, and final summary strictly in clear English.\n"
+    "5. Do NOT invoke supervisor dispatch scripts (such as scripts/dispatch.py or scripts/worker.sh).\n"
+    "6. In your final response, concisely report: (a) files created/modified, (b) commands run "
+    "and their pass/fail results, and (c) any caveats or unresolved issues."
+)
+
+
+def load_env_file(env_path: Path) -> dict[str, str]:
+    env: dict[str, str] = {}
+    if not env_path.exists():
+        return env
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+            v = v[1:-1]
+        env[k] = v
+    return env
+
+
+def strip_code_and_paths(text: str) -> str:
+    """Remove fenced code blocks, inline code, URLs, and file paths before English prose validation."""
+    cleaned = re.sub(r"```[\s\S]*?```", " ", text)
+    cleaned = re.sub(r"`[^`\n]+`", " ", cleaned)
+    cleaned = re.sub(r"https?://\S+", " ", cleaned)
+    cleaned = re.sub(r"(?:/[\w.\-]+)+", " ", cleaned)
+    return cleaned
+
+
+def validate_english_work_order(text: str, min_chars: int = 24) -> tuple[bool, list[str], list[str]]:
+    """
+    Validate that the work order is written in clear, unambiguous English.
+    Returns (is_valid, errors, warnings).
+    """
+    errors: list[str] = []
+    warnings: list[str] = []
+
+    stripped = text.strip()
+    if len(stripped) < min_chars:
+        errors.append(
+            f"Work order is too short ({len(stripped)} chars < minimum {min_chars}). "
+            "Provide detailed English requirements, target files, and acceptance criteria."
+        )
+        return False, errors, warnings
+
+    prose = strip_code_and_paths(stripped)
+
+    # Check for non-ASCII letters (Turkish diacritics, Cyrillic, CJK, Arabic, accented prose, etc.)
+    non_ascii_letters: list[str] = []
+    for ch in prose:
+        if ord(ch) > 127:
+            cat = unicodedata.category(ch)
+            # Allow standard English typographic punctuation (em-dash, smart quotes, bullets, arrows)
+            if cat.startswith("L"):
+                non_ascii_letters.append(ch)
+    if non_ascii_letters:
+        sample = "".join(dict.fromkeys(non_ascii_letters))[:12]
+        errors.append(
+            f"Non-English alphabetic characters detected in work order prose: '{sample}'. "
+            "Strict English Rule: all Supervisor -> Worker prompts MUST be written in English."
+        )
+
+    words = re.findall(r"[A-Za-zÀ-ÿğüşöçıİĞÜŞÖÇ']+", prose.lower())
+    if len(words) < 5:
+        errors.append("Work order prose must contain clear English instructions (at least 5 words).")
+    else:
+        non_en_hits = [w for w in words if w in NON_ENGLISH_STOPWORDS]
+        ratio = len(non_en_hits) / max(1, len(words))
+        if len(non_en_hits) >= 3 and ratio >= 0.08:
+            unique_hits = sorted(set(non_en_hits))[:10]
+            errors.append(
+                f"Detected likely non-English prose words ({', '.join(unique_hits)}). "
+                "Strict English Rule: rewrite the entire work order in clear English."
+            )
+
+    # Structural quality nudges (warnings only)
+    lowered = stripped.lower()
+    if not any(kw in lowered for kw in ("test", "verify", "acceptance", "criteria", "assert", "pytest")):
+        warnings.append(
+            "Work order does not explicitly mention verification/acceptance criteria. "
+            "Consider specifying exact tests or checks for higher Worker accuracy."
+        )
+
+    return len(errors) == 0, errors, warnings
+
+
+def run_host_cmd(cmd: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(cmd, cwd=str(cwd), text=True, capture_output=True)
+
+
+def get_git_snapshot(repo_dir: Path) -> dict[str, Any]:
+    """Snapshot git HEAD, tracked dirty paths, and untracked files before or after dispatch."""
+    in_git = run_host_cmd(["git", "rev-parse", "--is-inside-work-tree"], repo_dir)
+    if in_git.returncode != 0:
+        return {"is_git": False, "head": None, "status_lines": [], "untracked": [], "modified": []}
+
+    head = run_host_cmd(["git", "rev-parse", "--short", "HEAD"], repo_dir)
+    status = run_host_cmd(["git", "status", "--porcelain=v1", "-uall"], repo_dir)
+    lines = [l for l in status.stdout.splitlines() if l.strip()]
+    untracked: list[str] = []
+    modified: list[str] = []
+    for line in lines:
+        code = line[:2]
+        path = line[3:].strip()
+        if code == "??":
+            untracked.append(path)
+        else:
+            modified.append(path)
+    return {
+        "is_git": True,
+        "head": head.stdout.strip() if head.returncode == 0 else "(unborn)",
+        "status_lines": lines,
+        "untracked": sorted(untracked),
+        "modified": sorted(modified),
+    }
+
+
+def build_combined_diff(repo_dir: Path, pre_snap: dict[str, Any], post_snap: dict[str, Any]) -> tuple[str, list[str]]:
+    """Build a complete unified diff including tracked modifications AND newly created untracked files."""
+    if not post_snap["is_git"]:
+        return "# Workspace is not a git repository; diff unavailable.\n", []
+
+    parts: list[str] = []
+    diff_proc = run_host_cmd(["git", "diff", "--no-color"], repo_dir)
+    if diff_proc.stdout.strip():
+        parts.append(diff_proc.stdout)
+
+    staged_proc = run_host_cmd(["git", "diff", "--cached", "--no-color"], repo_dir)
+    if staged_proc.stdout.strip():
+        parts.append("# --- STAGED DIFF ---\n" + staged_proc.stdout)
+
+    pre_untracked = set(pre_snap.get("untracked", []))
+    new_untracked = [p for p in post_snap.get("untracked", []) if p not in pre_untracked]
+    # Also include any untracked files inside sandbox/ even if pre-existing when requested
+    for rel_path in new_untracked:
+        full_path = repo_dir / rel_path
+        if not full_path.is_file():
+            continue
+        try:
+            content = full_path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+            udiff = "".join(
+                difflib.unified_diff(
+                    [],
+                    content,
+                    fromfile="/dev/null",
+                    tofile=f"b/{rel_path}",
+                )
+            )
+            if udiff:
+                parts.append(f"diff --git a/{rel_path} b/{rel_path}\nnew file\n{udiff}")
+        except Exception as exc:
+            parts.append(f"# Could not diff new file {rel_path}: {exc}\n")
+
+    changed = sorted(set(post_snap.get("modified", [])) | set(new_untracked))
+    return "\n".join(parts) if parts else "# No file changes detected.\n", changed
+
+
+def parse_claude_json(raw_stdout: str) -> dict[str, Any]:
+    """Parse Claude Code `--output-format json` stdout cleanly even if prefixed with warnings."""
+    text = raw_stdout.strip()
+    if not text:
+        return {"parse_ok": False, "raw_text": ""}
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, dict):
+            return {"parse_ok": True, **parsed}
+        return {"parse_ok": True, "payload": parsed}
+    except json.JSONDecodeError:
+        # Try last JSON object line
+        for line in reversed(text.splitlines()):
+            line = line.strip()
+            if line.startswith("{") and line.endswith("}"):
+                try:
+                    parsed = json.loads(line)
+                    if isinstance(parsed, dict):
+                        return {"parse_ok": True, **parsed}
+                except json.JSONDecodeError:
+                    continue
+        return {"parse_ok": False, "raw_text": text}
+
+
+def render_audit_markdown(report: dict[str, Any]) -> str:
+    changed = report["changed_files"]
+    changed_md = "\n".join(f"- `{f}`" for f in changed) if changed else "- *(none)*"
+    test_block = "Not requested (`--test-cmd` not passed)."
+    if report["test_execution"]["ran"]:
+        t = report["test_execution"]
+        status_word = "PASSED" if t["exit_code"] == 0 else f"FAILED (exit {t['exit_code']})"
+        test_block = (
+            f"- **Command:** `{t['command']}`\n"
+            f"- **Status:** **{status_word}** (`{t['duration_seconds']:.2f}s`)\n"
+            f"- **Output file:** `{t['output_file']}`"
+        )
+
+    usage = report["worker"].get("usage") or {}
+    worker_result = report["worker"].get("result_text") or report["worker"].get("stderr") or "(no output)"
+
+    return f"""# Supervisor Audit Report — `{report['run_id']}`
+
+- **Timestamp (UTC):** {report['timestamp_utc']}
+- **Overall Status:** **{report['status']}**
+- **Target Workdir:** `{report['container_workdir']}`
+- **Model / Profile:** `{report['model']}` (`{report['profile']}`)
+- **Worker Exit Code:** `{report['worker']['exit_code']}`
+- **Wall-Clock Latency:** `{report['worker']['latency_seconds']:.2f}s`
+- **Turns:** `{report['worker'].get('num_turns', 'n/a')}`
+- **Token Usage:** input=`{usage.get('input_tokens', 'n/a')}` output=`{usage.get('output_tokens', 'n/a')}` cache_read=`{usage.get('cache_read_input_tokens', 'n/a')}`
+- **Revision Of:** `{report['revision_of'] or 'initial'}`
+
+## Changed / Created Files ({len(changed)})
+{changed_md}
+
+## Diff Artifact
+- Full unified diff saved at: `{report['artifacts']['diff']}` (`{report['diff_stats']['lines']}` lines, `+{report['diff_stats']['added']}` / `-{report['diff_stats']['removed']}`)
+
+## Automated Test Verification
+{test_block}
+
+## Worker Final Summary
+```text
+{worker_result.strip()[:4000]}
+```
+
+## Mandatory Supervisor Final Audit Gate Checklist
+Before accepting this work (or issuing a targeted English revision order), the Supervisor MUST verify:
+- [ ] Read `{report['artifacts']['diff']}` line-by-line and confirm changes strictly match the English work order.
+- [ ] Confirm no unintended edits, secrets, debug leftovers, or broken permissions exist.
+- [ ] Verify automated test output in `{report['artifacts']['test_output'] or 'N/A'}` (or run verification tests directly).
+- [ ] Decide: **ACCEPT** (integrate/report to user) OR **REVISE** (dispatch a targeted English follow-up with `--revision-of {report['run_id']}`).
+"""
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Dispatch a strict-English work order to the Podman Claude Code CLI worker backed by Colab Qwen 4."
+    )
+    src = parser.add_mutually_exclusive_group(required=True)
+    src.add_argument("--task", help="Inline English work order text")
+    src.add_argument("--task-file", type=Path, help="Path to an English work order markdown/text file (or '-' for stdin)")
+
+    parser.add_argument("--task-name", default="task", help="Short slug for audit directory naming")
+    parser.add_argument("--workdir", default=".", help="Subdirectory relative to /workspace inside container (default: .)")
+    parser.add_argument("--test-cmd", default="", help="Shell command run inside the container after worker finishes (e.g. 'pytest -q sandbox')")
+    parser.add_argument("--timeout", type=int, default=None, help="Worker timeout in seconds (overrides WORKER_TIMEOUT_SECONDS)")
+    parser.add_argument("--model", default=None, help="Model override (default: COLAB_SERVED_MODEL from .env)")
+    parser.add_argument("--allowed-tools", default="", help="Optional comma-separated Claude Code --allowed-tools restriction")
+    parser.add_argument("--revision-of", default="", help="Previous run_id if this is a targeted revision order")
+    parser.add_argument("--env-file", type=Path, default=ROOT_DIR / ".env", help="Path to .env file")
+    parser.add_argument("--dry-run", action="store_true", help="Validate English prompt & print podman exec command without running")
+    parser.add_argument("--skip-english-check", action="store_true", help="Bypass English validation (not recommended)")
+    args = parser.parse_args()
+
+    file_env = load_env_file(args.env_file)
+
+    def cfg(key: str, default: str) -> str:
+        return os.environ.get(key, file_env.get(key, default))
+
+    if args.task is not None:
+        work_order = args.task
+    elif str(args.task_file) == "-":
+        work_order = sys.stdin.read()
+    else:
+        work_order = args.task_file.read_text(encoding="utf-8")
+
+    enforce_english = cfg("DISPATCH_ENFORCE_ENGLISH", "1") == "1" and not args.skip_english_check
+    min_chars = int(cfg("DISPATCH_MIN_PROMPT_CHARS", "24"))
+    if enforce_english:
+        ok, errs, warns = validate_english_work_order(work_order, min_chars=min_chars)
+        for w in warns:
+            print(f"[dispatch][WARN] {w}", file=sys.stderr)
+        if not ok:
+            for e in errs:
+                print(f"[dispatch][ERROR] {e}", file=sys.stderr)
+            return 2
+
+    container_name = cfg("WORKER_CONTAINER_NAME", "qwen4-claude-worker")
+    base_url = cfg("COLAB_API_BASE_URL", "")
+    api_key = cfg("COLAB_API_KEY", "")
+    model = args.model or cfg("COLAB_SERVED_MODEL", "qwen4-35b-a3b")
+    profile = cfg("COLAB_PROFILE", "pro-l4-24gb")
+    workspace_dir = Path(cfg("WORKSPACE_DIR", str(ROOT_DIR))).resolve()
+    timeout_s = args.timeout if args.timeout is not None else int(cfg("WORKER_TIMEOUT_SECONDS", "600"))
+    permission_mode = cfg("WORKER_PERMISSION_MODE", "bypassPermissions")
+
+    # Resolve container working directory safely inside /workspace
+    rel_workdir = Path(args.workdir)
+    if rel_workdir.is_absolute() or ".." in rel_workdir.parts:
+        print("[dispatch][ERROR] --workdir must be a relative path inside /workspace without '..'", file=sys.stderr)
+        return 2
+    container_workdir = "/workspace" if str(rel_workdir) in (".", "") else f"/workspace/{rel_workdir.as_posix()}"
+
+    if not args.dry_run:
+        if not base_url or "replace-with" in base_url:
+            print("[dispatch][ERROR] COLAB_API_BASE_URL is not configured in .env.", file=sys.stderr)
+            return 1
+        if not api_key or "replace-with" in api_key:
+            print("[dispatch][ERROR] COLAB_API_KEY is not configured in .env.", file=sys.stderr)
+            return 1
+
+        # Verify persistent Podman worker is running
+        ps = subprocess.run(["podman", "ps", "--format", "{{.Names}}"], text=True, capture_output=True)
+        if container_name not in ps.stdout.splitlines():
+            print(
+                f"[dispatch][ERROR] Worker container '{container_name}' is not running. "
+                "Start it with: ./scripts/worker.sh up",
+                file=sys.stderr,
+            )
+            return 1
+
+    slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", args.task_name).strip("-").lower() or "task"
+    run_id = f"{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{slug}"
+    audit_dir = AUDIT_ROOT / run_id
+
+    claude_cmd = [
+        "claude",
+        "--bare",
+        "-p",
+        "--output-format",
+        "json",
+        "--permission-mode",
+        permission_mode,
+        "--no-session-persistence",
+        "--model",
+        model,
+        "--append-system-prompt",
+        WORKER_SYSTEM_PROMPT,
+    ]
+    if args.allowed_tools.strip():
+        claude_cmd.extend(["--allowed-tools", args.allowed_tools.strip()])
+    claude_cmd.append(work_order)
+
+    podman_cmd = [
+        "podman",
+        "exec",
+        "-w",
+        container_workdir,
+        "-e",
+        f"ANTHROPIC_BASE_URL={base_url}",
+        "-e",
+        f"ANTHROPIC_AUTH_TOKEN={api_key}",
+        "-e",
+        f"ANTHROPIC_API_KEY={api_key}",
+        "-e",
+        f"ANTHROPIC_MODEL={model}",
+        "-e",
+        f"ANTHROPIC_DEFAULT_OPUS_MODEL={model}",
+        "-e",
+        f"ANTHROPIC_DEFAULT_SONNET_MODEL={model}",
+        "-e",
+        f"ANTHROPIC_DEFAULT_HAIKU_MODEL={model}",
+        "-e",
+        f"CLAUDE_CODE_SUBAGENT_MODEL={model}",
+        "-e",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
+        "-e",
+        "CLAUDE_CODE_ATTRIBUTION_HEADER=0",
+        container_name,
+        *claude_cmd,
+    ]
+
+    if args.dry_run:
+        redacted = [
+            re.sub(r"(TOKEN|KEY)=.*", r"\1=***REDACTED***", tok)
+            for tok in podman_cmd
+        ]
+        print("[dispatch][DRY-RUN] English validation PASSED.")
+        print("[dispatch][DRY-RUN] Command:", " ".join(redacted[:-1]), "<WORK_ORDER>")
+        return 0
+
+    audit_dir.mkdir(parents=True, exist_ok=True)
+    work_order_path = audit_dir / "work_order.en.md"
+    work_order_path.write_text(work_order, encoding="utf-8")
+
+    pre_snap = get_git_snapshot(workspace_dir)
+    print(f"[dispatch] Run ID     : {run_id}")
+    print(f"[dispatch] Container  : {container_name} (workdir={container_workdir})")
+    print(f"[dispatch] Endpoint   : {base_url} (model={model}, profile={profile})")
+    print(f"[dispatch] Dispatching English work order ({len(work_order)} chars) ...")
+
+    t0 = time.monotonic()
+    timed_out = False
+    try:
+        proc = subprocess.run(
+            podman_cmd,
+            text=True,
+            capture_output=True,
+            timeout=timeout_s,
+        )
+        exit_code = proc.returncode
+        stdout_text = proc.stdout
+        stderr_text = proc.stderr
+    except subprocess.TimeoutExpired as exc:
+        timed_out = True
+        exit_code = 124
+        stdout_text = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
+        stderr_text = ((exc.stderr or "") if isinstance(exc.stderr, str) else "") + f"\n[dispatch] Timed out after {timeout_s}s."
+    latency_s = round(time.monotonic() - t0, 2)
+
+    parsed = parse_claude_json(stdout_text)
+    worker_resp_path = audit_dir / "worker_response.json"
+    worker_resp_path.write_text(
+        json.dumps(
+            {
+                "exit_code": exit_code,
+                "timed_out": timed_out,
+                "latency_seconds": latency_s,
+                "parsed": parsed,
+                "stderr": stderr_text,
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # Capture git diff & newly created files
+    post_snap = get_git_snapshot(workspace_dir)
+    diff_text, changed_files = build_combined_diff(workspace_dir, pre_snap, post_snap)
+    diff_path = audit_dir / "changes.diff"
+    diff_path.write_text(diff_text, encoding="utf-8")
+
+    changed_files_path = audit_dir / "changed_files.json"
+    changed_files_path.write_text(
+        json.dumps({"pre": pre_snap, "post": post_snap, "changed_files": changed_files}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+
+    diff_lines = diff_text.splitlines()
+    added_lines = sum(1 for l in diff_lines if l.startswith("+") and not l.startswith("+++"))
+    removed_lines = sum(1 for l in diff_lines if l.startswith("-") and not l.startswith("---"))
+
+    # Optional automated post-task verification tests inside container
+    test_info: dict[str, Any] = {
+        "ran": False,
+        "command": args.test_cmd,
+        "exit_code": None,
+        "duration_seconds": 0.0,
+        "output_file": "",
+    }
+    test_output_path: Path | None = None
+    if args.test_cmd.strip():
+        print(f"[dispatch] Running verification command inside container: {args.test_cmd}")
+        t_test0 = time.monotonic()
+        t_proc = subprocess.run(
+            ["podman", "exec", "-w", container_workdir, container_name, "bash", "-lc", args.test_cmd],
+            text=True,
+            capture_output=True,
+            timeout=300,
+        )
+        test_dur = round(time.monotonic() - t_test0, 2)
+        test_output_path = audit_dir / "test_output.txt"
+        test_output_path.write_text(
+            f"$ {args.test_cmd}\n[exit_code={t_proc.returncode}, duration={test_dur}s]\n\n"
+            f"=== STDOUT ===\n{t_proc.stdout}\n\n=== STDERR ===\n{t_proc.stderr}\n",
+            encoding="utf-8",
+        )
+        test_info = {
+            "ran": True,
+            "command": args.test_cmd,
+            "exit_code": t_proc.returncode,
+            "duration_seconds": test_dur,
+            "output_file": str(test_output_path),
+        }
+
+    is_error = bool(parsed.get("is_error")) or exit_code != 0 or timed_out
+    tests_failed = test_info["ran"] and test_info["exit_code"] != 0
+    if is_error:
+        overall_status = "WORKER_FAILED"
+    elif tests_failed:
+        overall_status = "TESTS_FAILED_NEEDS_AUDIT"
+    else:
+        overall_status = "COMPLETED_PENDING_SUPERVISOR_AUDIT"
+
+    report: dict[str, Any] = {
+        "run_id": run_id,
+        "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "status": overall_status,
+        "profile": profile,
+        "model": model,
+        "container_name": container_name,
+        "container_workdir": container_workdir,
+        "revision_of": args.revision_of or None,
+        "changed_files": changed_files,
+        "diff_stats": {
+            "lines": len(diff_lines),
+            "added": added_lines,
+            "removed": removed_lines,
+        },
+        "worker": {
+            "exit_code": exit_code,
+            "timed_out": timed_out,
+            "latency_seconds": latency_s,
+            "duration_ms": parsed.get("duration_ms"),
+            "num_turns": parsed.get("num_turns"),
+            "is_error": parsed.get("is_error"),
+            "usage": parsed.get("usage"),
+            "result_text": parsed.get("result") or parsed.get("raw_text", ""),
+            "stderr": stderr_text,
+        },
+        "test_execution": test_info,
+        "artifacts": {
+            "dir": str(audit_dir),
+            "work_order": str(work_order_path),
+            "worker_response": str(worker_resp_path),
+            "diff": str(diff_path),
+            "changed_files": str(changed_files_path),
+            "test_output": str(test_output_path) if test_output_path else "",
+            "report_json": str(audit_dir / "audit_report.json"),
+            "report_md": str(audit_dir / "audit_report.md"),
+        },
+    }
+
+    (audit_dir / "audit_report.json").write_text(
+        json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    (audit_dir / "audit_report.md").write_text(render_audit_markdown(report), encoding="utf-8")
+
+    print("\n" + "=" * 72)
+    print(f"DISPATCH COMPLETE — STATUS: {overall_status}")
+    print("=" * 72)
+    print(f"Run ID        : {run_id}")
+    print(f"Latency       : {latency_s:.2f}s (worker exit={exit_code})")
+    print(f"Changed files : {len(changed_files)} -> {', '.join(changed_files) if changed_files else '(none)'}")
+    print(f"Diff stats    : +{added_lines} / -{removed_lines} ({diff_path})")
+    if test_info["ran"]:
+        print(f"Test result   : exit={test_info['exit_code']} ({test_info['duration_seconds']:.2f}s) -> {test_output_path}")
+    print(f"Audit report  : {audit_dir / 'audit_report.md'}")
+    print("=" * 72)
+    print("SUPERVISOR ACTION REQUIRED: Inspect audit_report.md and changes.diff before accepting.")
+
+    if is_error:
+        return 1
+    if tests_failed:
+        return 3
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

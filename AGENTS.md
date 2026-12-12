@@ -1,0 +1,114 @@
+# AGENTS.md — Supervisor-Worker Orchestration Handbook
+
+This repository implements a **Local-to-Colab Hybrid AI Coding Orchestrator** using a **Supervisor -> Worker** architecture:
+
+```text
+Supervisor Agent (Host: Antigravity CLI / Claude Code CLI / OpenCode CLI)
+   │  1. Plans architecture & writes a detailed English work order
+   │  2. Dispatches via: python3 ./scripts/dispatch.py ...
+   ▼
+Persistent Rootless Podman Worker (`qwen4-claude-worker`, `--userns=keep-id`)
+   │  Claude Code CLI (`claude --bare -p --output-format json`)
+   │  Executes edits, refactoring, boilerplate, and tests inside `/workspace`
+   ▼  HTTPS + Bearer/x-api-key auth (Cloudflare Tunnel)
+Google Colab Inference Stack (Quantized `Qwen/Qwen4-35B-A3B`)
+   │  Authenticated Edge Proxy -> Native Anthropic `/v1/messages` (llama-server / vLLM)
+   ▼
+Automated Audit Bundle (`audit_logs/<run_id>/`)
+   │  Supervisor MUST audit `audit_report.md`, `changes.diff`, and `test_output.txt`
+```
+
+---
+
+## 1. Pre-Flight Health Check (Always Run First)
+
+Before delegating implementation tasks, verify both the local Podman worker and the remote Colab Qwen 4 endpoint:
+
+```bash
+./scripts/worker.sh health
+# Or: make health
+```
+
+- If the Podman worker container is not running: `./scripts/worker.sh up`
+- If `.env` was recently updated with a new Colab tunnel URL or API key: `./scripts/worker.sh restart`
+- If Colab `/health` fails: confirm the Colab notebook (`colab/qwen4_colab_server.ipynb`) is running and `.env` has the latest `COLAB_API_BASE_URL` and `COLAB_API_KEY`.
+
+---
+
+## 2. Division of Responsibility
+
+| Role | Agent | Responsibilities |
+| :--- | :--- | :--- |
+| **Supervisor** | **You** (Antigravity CLI, Claude Code CLI, or OpenCode CLI on host) | Understand user goals, inspect architecture, break work into crisp scoped tasks, write strict **English** work orders, dispatch to Worker, audit diffs/tests, accept or issue targeted English revisions. |
+| **Worker** | **Claude Code CLI inside Podman** backed by **Colab Qwen 4** | Heavy file creation/editing, boilerplate, refactoring, unit test writing, and running verification commands inside `/workspace`. |
+
+---
+
+## 3. Strict English Rule (Mandatory & Enforced)
+
+Every prompt, work order, acceptance criterion, and revision instruction sent to the Worker **MUST be written in clear, precise, unambiguous English** — even if the end user communicates with the Supervisor in another language.
+
+- `scripts/dispatch.py` actively validates English prose (outside fenced code blocks and file paths) and rejects non-English or vague prompts with exit code `2`.
+- Use `templates/work_order.en.md` as the blueprint for high-precision work orders. Always specify:
+  1. **Objective** (exact outcome)
+  2. **Target Scope & Files** (exact relative paths to create/modify and out-of-scope boundaries)
+  3. **Detailed Specification** (signatures, types, error handling, edge cases, constraints)
+  4. **Verification & Acceptance Criteria** (exact test commands and expected assertions)
+
+---
+
+## 4. How to Dispatch a Work Order
+
+### Inline English work order
+```bash
+python3 ./scripts/dispatch.py \
+  --task-name "implement-parser" \
+  --workdir "sandbox/my_feature" \
+  --test-cmd "pytest -q" \
+  --task "Create parser.py implementing parse_records(text: str) -> list[dict] with strict validation, plus comprehensive unit tests in test_parser.py, and run pytest -q to confirm all tests pass."
+```
+
+### From a structured English work-order file (recommended for complex tasks)
+```bash
+python3 ./scripts/dispatch.py \
+  --task-name "refactor-module" \
+  --workdir "." \
+  --test-cmd "pytest -q tests" \
+  --task-file path/to/work_order.en.md
+```
+
+### Targeted revision order after audit
+```bash
+python3 ./scripts/dispatch.py \
+  --task-name "fix-edge-case" \
+  --revision-of "<previous_run_id>" \
+  --workdir "sandbox/my_feature" \
+  --test-cmd "pytest -q" \
+  --task "Fix the empty-input handling bug in parser.py line 42 so empty strings return [] instead of raising ValueError, add a regression test in test_parser.py, and verify pytest -q passes."
+```
+
+---
+
+## 5. Mandatory Supervisor Final Audit Gate
+
+**NEVER blindly accept Worker output.** After every `dispatch.py` run, inspect the generated audit bundle under `audit_logs/<run_id>/`:
+
+1. Read `audit_logs/<run_id>/audit_report.md` (status, exit code, changed files, latency, token usage).
+2. Read `audit_logs/<run_id>/changes.diff` line-by-line (covers both tracked `git diff` and newly created files).
+3. Read `audit_logs/<run_id>/test_output.txt` (or run verification tests directly) to confirm all acceptance criteria pass.
+4. Check for:
+   - Logic bugs, missing edge cases, or unintended edits outside requested scope
+   - Leaked secrets, hardcoded tokens, or stray debug artifacts
+   - Clean host file ownership (rootless `--userns=keep-id` preserves host UID/GID)
+5. **Gate Decision:**
+   - **ACCEPT:** Report verified changes and test evidence concisely to the user.
+   - **REVISE:** Issue a targeted, concrete English revision order via `dispatch.py --revision-of <run_id>` detailing the exact defects to fix.
+
+---
+
+## 6. Security & Operational Rules
+
+- **Never** commit `.env`, API keys, OAuth tokens, or `audit_logs/` to git.
+- **Never** print or expose `COLAB_API_KEY` in prompts, logs, or summaries.
+- **Never** invoke `scripts/dispatch.py` from inside the worker container (Workers run with `claude --bare` to prevent recursion).
+- GPU profiles are centralized in `config/profiles.yaml` (`free-t4-16gb`, `pro-l4-24gb`, `pro-a100-40gb`, `ultra-a100-80gb`).

@@ -1,0 +1,43 @@
+# Environment & secrets (NEVER commit)
+.env
+.env.*
+!.env.example
+*.secret
+*.pem
+*.key
+*credentials*.json
+*client_secret*.json
+*token*.json
+colab/runtime_secrets*
+
+# Audit logs & dispatcher artifacts (generated at runtime)
+audit_logs/
+!audit_logs/.gitkeep
+
+# Sandbox temporary artifacts (keep directory)
+sandbox/**
+!sandbox/.gitkeep
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+*.egg-info/
+
+# Model weights & caches
+*.gguf
+*.gguf_file
+*.safetensors
+.cache/
+models/
+
+# OS / Editor
+.DS_Store
+*.swp
+*.swo
+*~

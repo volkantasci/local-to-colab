@@ -1,0 +1,470 @@
+#!/usr/bin/env python3
+"""
+Lightweight Authenticated Anthropic-Compatibility Edge Proxy for Colab Qwen 4.
+
+Sits between `cloudflared` (public HTTPS tunnel) and the local inference engine
+(`llama-server` or `vLLM` on 127.0.0.1:8081) to guarantee:
+  1. Constant-time API key authentication (`Authorization: Bearer <key>` or `x-api-key: <key>`)
+     enforced across ALL routes (never exposes unauthenticated inference or metadata).
+  2. Automatic model-alias rewriting (any `claude-*` or alias requested by Claude Code CLI
+     main/subagent/helper calls is mapped cleanly to the served Qwen 4 model).
+  3. Anthropic Messages API payload compatibility normalization (safe handling of Claude Code
+     beta fields if upstream rejects them, plus fallback `/v1/messages/count_tokens`).
+  4. Zero-buffering SSE passthrough so Claude Code receives token & tool_use deltas immediately.
+"""
+
+from __future__ import annotations
+
+import hmac
+import json
+import logging
+import math
+import os
+import time
+from contextlib import asynccontextmanager
+from typing import Any, AsyncIterator
+
+import httpx
+from fastapi import FastAPI, Request, Response
+from fastapi.responses import JSONResponse, StreamingResponse
+
+logging.basicConfig(
+    level=os.environ.get("PROXY_LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
+logger = logging.getLogger("qwen4-auth-proxy")
+
+UPSTREAM_BASE_URL = os.environ.get("UPSTREAM_BASE_URL", "http://127.0.0.1:8081").rstrip("/")
+UPSTREAM_API_KEY = os.environ.get("UPSTREAM_API_KEY", "")
+PROXY_API_KEY = os.environ.get("PROXY_API_KEY", "")
+SERVED_MODEL_NAME = os.environ.get("SERVED_MODEL_NAME", "qwen4-35b-a3b")
+ACTIVE_PROFILE = os.environ.get("ACTIVE_PROFILE", "unknown")
+ACTIVE_ENGINE = os.environ.get("ACTIVE_ENGINE", "llama_cpp")
+STRIP_CACHE_CONTROL = os.environ.get("PROXY_STRIP_CACHE_CONTROL", "0") == "1"
+NORMALIZE_ADAPTIVE_THINKING = os.environ.get("PROXY_NORMALIZE_ADAPTIVE_THINKING", "1") == "1"
+ADAPTIVE_THINKING_BUDGET = int(os.environ.get("PROXY_ADAPTIVE_THINKING_BUDGET", "8192"))
+REQUEST_TIMEOUT_SECONDS = float(os.environ.get("PROXY_REQUEST_TIMEOUT", "600"))
+
+HOP_BY_HOP_HEADERS = {
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailers",
+    "transfer-encoding",
+    "upgrade",
+    "host",
+    "content-length",
+}
+
+if not PROXY_API_KEY or len(PROXY_API_KEY) < 16:
+    raise RuntimeError(
+        "PROXY_API_KEY must be set to a strong secret (>= 16 chars). Refusing to start unauthenticated."
+    )
+
+_client: httpx.AsyncClient | None = None
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    global _client
+    timeout = httpx.Timeout(
+        connect=15.0,
+        read=REQUEST_TIMEOUT_SECONDS,
+        write=60.0,
+        pool=30.0,
+    )
+    limits = httpx.Limits(max_connections=64, max_keepalive_connections=16)
+    _client = httpx.AsyncClient(base_url=UPSTREAM_BASE_URL, timeout=timeout, limits=limits)
+    logger.info(
+        "Auth compat proxy started | upstream=%s model=%s profile=%s engine=%s",
+        UPSTREAM_BASE_URL,
+        SERVED_MODEL_NAME,
+        ACTIVE_PROFILE,
+        ACTIVE_ENGINE,
+    )
+    try:
+        yield
+    finally:
+        if _client is not None:
+            await _client.aclose()
+
+
+app = FastAPI(title="Qwen4 Authenticated Anthropic Edge Proxy", lifespan=lifespan)
+
+
+def _extract_presented_key(request: Request) -> str | None:
+    x_api_key = request.headers.get("x-api-key")
+    if x_api_key:
+        return x_api_key.strip()
+    auth = request.headers.get("authorization")
+    if auth:
+        parts = auth.strip().split(None, 1)
+        if len(parts) == 2 and parts[0].lower() == "bearer":
+            return parts[1].strip()
+    return None
+
+
+def _is_authorized(request: Request) -> bool:
+    presented = _extract_presented_key(request)
+    if not presented:
+        return False
+    return hmac.compare_digest(presented.encode("utf-8"), PROXY_API_KEY.encode("utf-8"))
+
+
+def _unauthorized_response() -> JSONResponse:
+    return JSONResponse(
+        status_code=401,
+        content={
+            "type": "error",
+            "error": {
+                "type": "authentication_error",
+                "message": "Invalid or missing API key. Provide Authorization: Bearer <key> or x-api-key.",
+            },
+        },
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+def _strip_cache_control_recursive(obj: Any) -> Any:
+    if isinstance(obj, dict):
+        return {
+            k: _strip_cache_control_recursive(v)
+            for k, v in obj.items()
+            if k != "cache_control"
+        }
+    if isinstance(obj, list):
+        return [_strip_cache_control_recursive(item) for item in obj]
+    return obj
+
+
+def _normalize_anthropic_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Normalize Claude Code Anthropic payloads for reliable Qwen 4 / llama-server / vLLM execution."""
+    data = dict(payload)
+
+    # Always map requested Claude/alias model names to the active served Qwen 4 model
+    requested_model = str(data.get("model", ""))
+    if requested_model != SERVED_MODEL_NAME:
+        data["model"] = SERVED_MODEL_NAME
+
+    # Normalize Anthropic "adaptive" thinking blocks to standard enabled/budget format
+    thinking = data.get("thinking")
+    if NORMALIZE_ADAPTIVE_THINKING and isinstance(thinking, dict):
+        if thinking.get("type") == "adaptive":
+            max_tokens = int(data.get("max_tokens") or 8192)
+            budget = min(ADAPTIVE_THINKING_BUDGET, max(1024, max_tokens - 512))
+            data["thinking"] = {"type": "enabled", "budget_tokens": budget}
+
+    # Ensure max_tokens is >= 1 (vLLM rejects max_tokens=0 pre-warm requests)
+    if "max_tokens" in data and isinstance(data["max_tokens"], int) and data["max_tokens"] <= 0:
+        data["max_tokens"] = 1
+
+    # Drop Anthropic-specific beta-only envelope keys unsupported by local servers
+    for unsupported_key in ("context_management", "output_config", "container", "mcp_servers"):
+        data.pop(unsupported_key, None)
+
+    if STRIP_CACHE_CONTROL:
+        data = _strip_cache_control_recursive(data)
+
+    return data
+
+
+def _build_upstream_headers(request: Request, is_json: bool = False) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    for k, v in request.headers.items():
+        lk = k.lower()
+        if lk in HOP_BY_HOP_HEADERS or lk in ("authorization", "x-api-key"):
+            continue
+        headers[k] = v
+
+    if is_json:
+        headers["content-type"] = "application/json"
+
+    upstream_token = UPSTREAM_API_KEY or PROXY_API_KEY
+    headers["authorization"] = f"Bearer {upstream_token}"
+    headers["x-api-key"] = upstream_token
+    return headers
+
+
+def _filter_response_headers(upstream_headers: httpx.Headers) -> dict[str, str]:
+    filtered: dict[str, str] = {}
+    for k, v in upstream_headers.items():
+        if k.lower() in HOP_BY_HOP_HEADERS:
+            continue
+        filtered[k] = v
+    return filtered
+
+
+def _estimate_tokens_fallback(payload: dict[str, Any]) -> int:
+    serialized = json.dumps(payload, ensure_ascii=False)
+    return max(1, math.ceil(len(serialized) / 3.8))
+
+
+@app.get("/health")
+async def health(request: Request) -> Response:
+    if not _is_authorized(request):
+        return _unauthorized_response()
+
+    assert _client is not None
+    upstream_status = "unknown"
+    upstream_code = 0
+    try:
+        upstream_headers = _build_upstream_headers(request)
+        resp = await _client.get("/health", headers=upstream_headers, timeout=10.0)
+        upstream_code = resp.status_code
+        if resp.status_code == 200:
+            upstream_status = "ok"
+        else:
+            upstream_status = f"http_{resp.status_code}"
+    except Exception as exc:
+        upstream_status = f"unreachable: {type(exc).__name__}"
+
+    ok = upstream_status == "ok"
+    return JSONResponse(
+        status_code=200 if ok else 503,
+        content={
+            "status": "ok" if ok else "degraded",
+            "upstream_status": upstream_status,
+            "upstream_http_code": upstream_code,
+            "model": SERVED_MODEL_NAME,
+            "profile": ACTIVE_PROFILE,
+            "engine": ACTIVE_ENGINE,
+        },
+    )
+
+
+@app.get("/v1/models")
+async def list_models(request: Request) -> Response:
+    if not _is_authorized(request):
+        return _unauthorized_response()
+
+    assert _client is not None
+    upstream_headers = _build_upstream_headers(request)
+    try:
+        resp = await _client.get("/v1/models", headers=upstream_headers, timeout=15.0)
+        if resp.status_code == 200:
+            return Response(
+                content=resp.content,
+                status_code=resp.status_code,
+                media_type=resp.headers.get("content-type", "application/json"),
+            )
+    except Exception as exc:
+        logger.warning("Upstream /v1/models fallback triggered: %s", exc)
+
+    return JSONResponse(
+        content={
+            "object": "list",
+            "data": [
+                {
+                    "id": SERVED_MODEL_NAME,
+                    "object": "model",
+                    "owned_by": "qwen4-colab",
+                }
+            ],
+        }
+    )
+
+
+@app.post("/v1/messages/count_tokens")
+async def count_tokens(request: Request) -> Response:
+    if not _is_authorized(request):
+        return _unauthorized_response()
+
+    assert _client is not None
+    raw_body = await request.body()
+    try:
+        payload = json.loads(raw_body)
+    except json.JSONDecodeError:
+        return JSONResponse(
+            status_code=400,
+            content={"type": "error", "error": {"type": "invalid_request_error", "message": "Invalid JSON body"}},
+        )
+
+    normalized = _normalize_anthropic_payload(payload)
+    upstream_headers = _build_upstream_headers(request, is_json=True)
+    try:
+        resp = await _client.post(
+            "/v1/messages/count_tokens",
+            headers=upstream_headers,
+            content=json.dumps(normalized).encode("utf-8"),
+            timeout=30.0,
+        )
+        if resp.status_code == 200:
+            return Response(
+                content=resp.content,
+                status_code=200,
+                media_type=resp.headers.get("content-type", "application/json"),
+            )
+    except Exception as exc:
+        logger.warning("count_tokens upstream failed (%s); returning fallback estimate", exc)
+
+    return JSONResponse(content={"input_tokens": _estimate_tokens_fallback(normalized)})
+
+
+@app.post("/v1/messages")
+async def anthropic_messages(request: Request) -> Response:
+    if not _is_authorized(request):
+        return _unauthorized_response()
+
+    assert _client is not None
+    t0 = time.monotonic()
+    raw_body = await request.body()
+    try:
+        payload = json.loads(raw_body)
+    except json.JSONDecodeError:
+        return JSONResponse(
+            status_code=400,
+            content={"type": "error", "error": {"type": "invalid_request_error", "message": "Invalid JSON body"}},
+        )
+
+    orig_model = payload.get("model", "")
+    is_stream = bool(payload.get("stream", False))
+    tools_count = len(payload.get("tools", [])) if isinstance(payload.get("tools"), list) else 0
+    normalized = _normalize_anthropic_payload(payload)
+    encoded_body = json.dumps(normalized, ensure_ascii=False).encode("utf-8")
+    upstream_headers = _build_upstream_headers(request, is_json=True)
+
+    if is_stream:
+        req = _client.build_request(
+            "POST",
+            "/v1/messages",
+            headers=upstream_headers,
+            content=encoded_body,
+        )
+        upstream_resp = await _client.send(req, stream=True)
+        resp_headers = _filter_response_headers(upstream_resp.headers)
+        resp_headers["Cache-Control"] = "no-cache"
+        resp_headers["X-Accel-Buffering"] = "no"
+
+        if upstream_resp.status_code >= 400:
+            err_body = await upstream_resp.aread()
+            await upstream_resp.aclose()
+            elapsed_ms = int((time.monotonic() - t0) * 1000)
+            logger.warning(
+                "POST /v1/messages stream=true orig_model=%s tools=%d status=%d latency_ms=%d",
+                orig_model,
+                tools_count,
+                upstream_resp.status_code,
+                elapsed_ms,
+            )
+            return Response(
+                content=err_body,
+                status_code=upstream_resp.status_code,
+                media_type=upstream_resp.headers.get("content-type", "application/json"),
+            )
+
+        async def _stream_generator() -> AsyncIterator[bytes]:
+            try:
+                async for chunk in upstream_resp.aiter_raw():
+                    if chunk:
+                        yield chunk
+            finally:
+                await upstream_resp.aclose()
+                elapsed_ms = int((time.monotonic() - t0) * 1000)
+                logger.info(
+                    "POST /v1/messages stream=true orig_model=%s->%s tools=%d status=%d latency_ms=%d",
+                    orig_model,
+                    SERVED_MODEL_NAME,
+                    tools_count,
+                    upstream_resp.status_code,
+                    elapsed_ms,
+                )
+
+        return StreamingResponse(
+            _stream_generator(),
+            status_code=upstream_resp.status_code,
+            headers=resp_headers,
+            media_type=upstream_resp.headers.get("content-type", "text/event-stream"),
+        )
+
+    # Non-streaming request
+    upstream_resp = await _client.post(
+        "/v1/messages",
+        headers=upstream_headers,
+        content=encoded_body,
+    )
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+    logger.info(
+        "POST /v1/messages stream=false orig_model=%s->%s tools=%d status=%d latency_ms=%d",
+        orig_model,
+        SERVED_MODEL_NAME,
+        tools_count,
+        upstream_resp.status_code,
+        elapsed_ms,
+    )
+    return Response(
+        content=upstream_resp.content,
+        status_code=upstream_resp.status_code,
+        headers=_filter_response_headers(upstream_resp.headers),
+        media_type=upstream_resp.headers.get("content-type", "application/json"),
+    )
+
+
+@app.api_route("/{full_path:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
+async def catch_all_proxy(full_path: str, request: Request) -> Response:
+    """Authenticate and forward other OpenAI/Anthropic compatible routes (e.g., /v1/chat/completions)."""
+    if not _is_authorized(request):
+        return _unauthorized_response()
+
+    assert _client is not None
+    raw_body = await request.body()
+    is_json = "application/json" in request.headers.get("content-type", "").lower()
+    if is_json and raw_body:
+        try:
+            body_obj = json.loads(raw_body)
+            if isinstance(body_obj, dict) and "model" in body_obj:
+                body_obj["model"] = SERVED_MODEL_NAME
+                raw_body = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
+        except json.JSONDecodeError:
+            pass
+
+    upstream_headers = _build_upstream_headers(request, is_json=is_json)
+    url_path = f"/{full_path}"
+    if request.url.query:
+        url_path = f"{url_path}?{request.url.query}"
+
+    req = _client.build_request(
+        request.method,
+        url_path,
+        headers=upstream_headers,
+        content=raw_body,
+    )
+    upstream_resp = await _client.send(req, stream=True)
+    content_type = upstream_resp.headers.get("content-type", "application/octet-stream")
+    if "text/event-stream" in content_type.lower():
+        resp_headers = _filter_response_headers(upstream_resp.headers)
+        resp_headers["Cache-Control"] = "no-cache"
+        resp_headers["X-Accel-Buffering"] = "no"
+
+        async def _pass_stream() -> AsyncIterator[bytes]:
+            try:
+                async for chunk in upstream_resp.aiter_raw():
+                    if chunk:
+                        yield chunk
+            finally:
+                await upstream_resp.aclose()
+
+        return StreamingResponse(
+            _pass_stream(),
+            status_code=upstream_resp.status_code,
+            headers=resp_headers,
+            media_type=content_type,
+        )
+
+    body_bytes = await upstream_resp.aread()
+    await upstream_resp.aclose()
+    return Response(
+        content=body_bytes,
+        status_code=upstream_resp.status_code,
+        headers=_filter_response_headers(upstream_resp.headers),
+        media_type=content_type,
+    )
+
+
+if __name__ == "__main__":
+    import uvicorn
+
+    host = os.environ.get("PROXY_HOST", "127.0.0.1")
+    port = int(os.environ.get("PROXY_PORT", "8080"))
+    uvicorn.run(app, host=host, port=port, log_level=os.environ.get("PROXY_LOG_LEVEL", "info").lower())
