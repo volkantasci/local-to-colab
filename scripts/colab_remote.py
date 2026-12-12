@@ -152,6 +152,9 @@ def cmd_up(args: argparse.Namespace) -> int:
         check=True,
     )
 
+    mtp_flag = "0" if args.no_mtp else env.get("COLAB_ENABLE_MTP", "1")
+    reasoning_effort = (args.reasoning or env.get("COLAB_REASONING_EFFORT", "low")).strip().lower()
+
     exec_cmd = [
         colab_bin,
         f"--auth={args.auth}",
@@ -166,6 +169,10 @@ def cmd_up(args: argparse.Namespace) -> int:
         f"COLAB_API_KEY={api_key}",
         "--env",
         f"USE_VLLM={'1' if args.use_vllm else '0'}",
+        "--env",
+        f"COLAB_ENABLE_MTP={mtp_flag}",
+        "--env",
+        f"COLAB_REASONING_EFFORT={reasoning_effort}",
         "-f",
         str(BOOTSTRAP_FILE),
     ]
@@ -255,6 +262,13 @@ def main() -> int:
 
     p_up = sub.add_parser("up", help="Provision Colab GPU, boot Qwen 4 stack, update .env, and restart Podman worker")
     p_up.add_argument("--profile", default="", help="Profile from config/profiles.yaml (default: COLAB_PROFILE in .env)")
+    p_up.add_argument(
+        "--reasoning",
+        choices=("xhigh", "high", "low", "off", "auto"),
+        default="",
+        help="Qwen 4 worker reasoning effort (default: COLAB_REASONING_EFFORT in .env or 'low')",
+    )
+    p_up.add_argument("--no-mtp", action="store_true", help="Disable built-in MTP speculative decoding")
     p_up.add_argument("--use-vllm", action="store_true", help="Use vLLM FP8 backend (ultra-a100-80gb only)")
     p_up.add_argument("--recreate", action="store_true", help="Stop and recreate the Colab session from scratch")
 

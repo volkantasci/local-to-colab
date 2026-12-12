@@ -40,6 +40,8 @@ PROXY_API_KEY = os.environ.get("PROXY_API_KEY", "")
 SERVED_MODEL_NAME = os.environ.get("SERVED_MODEL_NAME", "qwen4-35b-a3b")
 ACTIVE_PROFILE = os.environ.get("ACTIVE_PROFILE", "unknown")
 ACTIVE_ENGINE = os.environ.get("ACTIVE_ENGINE", "llama_cpp")
+PROXY_REASONING_EFFORT = os.environ.get("PROXY_REASONING_EFFORT", "auto").strip().lower()
+PROXY_MTP_ENABLED = os.environ.get("PROXY_MTP_ENABLED", "1") == "1"
 STRIP_CACHE_CONTROL = os.environ.get("PROXY_STRIP_CACHE_CONTROL", "0") == "1"
 NORMALIZE_ADAPTIVE_THINKING = os.environ.get("PROXY_NORMALIZE_ADAPTIVE_THINKING", "1") == "1"
 ADAPTIVE_THINKING_BUDGET = int(os.environ.get("PROXY_ADAPTIVE_THINKING_BUDGET", "8192"))
@@ -148,9 +150,12 @@ def _normalize_anthropic_payload(payload: dict[str, Any]) -> dict[str, Any]:
     if requested_model != SERVED_MODEL_NAME:
         data["model"] = SERVED_MODEL_NAME
 
-    # Normalize Anthropic "adaptive" thinking blocks to standard enabled/budget format
+    # Normalize Anthropic thinking blocks to avoid Qwen4 template conflicts
     thinking = data.get("thinking")
-    if NORMALIZE_ADAPTIVE_THINKING and isinstance(thinking, dict):
+    if PROXY_REASONING_EFFORT == "off":
+        # Qwen4 chat template raises an error if enable_thinking=true with reasoning_effort=off
+        data.pop("thinking", None)
+    elif NORMALIZE_ADAPTIVE_THINKING and isinstance(thinking, dict):
         if thinking.get("type") == "adaptive":
             max_tokens = int(data.get("max_tokens") or 8192)
             budget = min(ADAPTIVE_THINKING_BUDGET, max(1024, max_tokens - 512))
@@ -230,6 +235,8 @@ async def health(request: Request) -> Response:
             "model": SERVED_MODEL_NAME,
             "profile": ACTIVE_PROFILE,
             "engine": ACTIVE_ENGINE,
+            "reasoning_effort": PROXY_REASONING_EFFORT,
+            "mtp_enabled": PROXY_MTP_ENABLED,
         },
     )
 

@@ -78,6 +78,8 @@ def main() -> int:
     use_vllm = os.environ.get("USE_VLLM", "0").strip() == "1"
     hf_token = os.environ.get("HF_TOKEN", "").strip()
     release_override = os.environ.get("LLAMA_CPP_RELEASE", "").strip()
+    mtp_override = os.environ.get("COLAB_ENABLE_MTP", "").strip()
+    effort_override = os.environ.get("COLAB_REASONING_EFFORT", "").strip().lower()
 
     if len(api_key) < 16:
         raise RuntimeError("COLAB_API_KEY env var must be >= 16 chars.")
@@ -140,6 +142,20 @@ def main() -> int:
 
     backend_env = os.environ.copy()
     sampling = defaults["sampling"]
+    spec_cfg = defaults.get("speculative") or {}
+    mtp_enabled = (
+        (mtp_override != "0") if mtp_override else bool(spec_cfg.get("enabled", True))
+    )
+    reasoning_effort = effort_override or str(defaults.get("reasoning_effort", "low")).strip().lower()
+    if reasoning_effort not in ("xhigh", "high", "low", "off", "auto"):
+        raise ValueError(
+            f"Invalid COLAB_REASONING_EFFORT='{reasoning_effort}'. Must be xhigh, high, low, off, or auto."
+        )
+    print(
+        f"[bootstrap] Performance tuning -> mtp={mtp_enabled} reasoning_effort={reasoning_effort} "
+        f"lazy_mode={prof['lazy_mode']} parallel={prof['parallel']}",
+        flush=True,
+    )
 
     if use_vllm:
         vcfg = prof.get("vllm_alternative")
@@ -196,6 +212,7 @@ def main() -> int:
         if not primary_path.exists():
             raise FileNotFoundError(f"Primary GGUF shard missing: {primary_path}")
 
+        effective_reasoning = "off" if reasoning_effort == "off" else str(prof["reasoning"])
         backend_cmd = [
             str(server_bin),
             "--model", str(primary_path),
@@ -204,6 +221,8 @@ def main() -> int:
             "--port", str(backend_port),
             "--api-key", api_key,
             "--ctx-size", str(prof["ctx_size"]),
+            "--batch-size", str(prof.get("batch_size", 2048)),
+            "--ubatch-size", str(prof.get("ubatch_size", 1024)),
             "--n-gpu-layers", str(prof["n_gpu_layers"]),
             "--parallel", str(prof["parallel"]),
             "--load-mode", str(prof["load_mode"]),
@@ -213,7 +232,7 @@ def main() -> int:
             "--cache-type-v", str(prof["cache_type_v"]),
             "--fit", str(prof["fit"]),
             "--jinja",
-            "--reasoning", str(prof["reasoning"]),
+            "--reasoning", effective_reasoning,
             "--reasoning-format", str(prof["reasoning_format"]),
             "--temp", str(sampling["temperature"]),
             "--top-p", str(sampling["top_p"]),
@@ -221,6 +240,12 @@ def main() -> int:
             "--min-p", str(sampling["min_p"]),
             "--presence-penalty", str(sampling["presence_penalty"]),
         ]
+        if mtp_enabled:
+            spec_type = str(spec_cfg.get("type", "draft-mtp"))
+            draft_n_max = int(prof.get("spec_draft_n_max", spec_cfg.get("draft_n_max", 3)))
+            backend_cmd.extend(["--spec-type", spec_type, "--spec-draft-n-max", str(draft_n_max)])
+        if reasoning_effort in ("xhigh", "high", "low", "off"):
+            backend_cmd.extend(["--chat-template-kwargs", json.dumps({"reasoning_effort": reasoning_effort})])
         for ot in prof.get("override_tensors", []):
             backend_cmd.extend(["-ot", str(ot)])
         for extra in prof.get("extra_args", []):
@@ -268,6 +293,8 @@ def main() -> int:
             "SERVED_MODEL_NAME": served_model,
             "ACTIVE_PROFILE": profile_name,
             "ACTIVE_ENGINE": engine_label,
+            "PROXY_REASONING_EFFORT": reasoning_effort,
+            "PROXY_MTP_ENABLED": "1" if mtp_enabled else "0",
             "PROXY_HOST": proxy_host,
             "PROXY_PORT": str(proxy_port),
         }

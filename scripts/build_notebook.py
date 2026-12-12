@@ -59,6 +59,8 @@ This self-contained notebook deploys **quantized `Qwen/Qwen4-35B-A3B`** on Googl
             """
 #@title 1. Configuration & Profile Selection { display-mode: "form" }
 PROFILE = "pro-l4-24gb"  #@param ["pro-l4-24gb", "free-t4-16gb", "pro-a100-40gb", "ultra-a100-80gb"]
+REASONING_EFFORT = "low"  #@param ["low", "high", "xhigh", "off", "auto"]
+ENABLE_MTP_SPECULATIVE = True  #@param {type:"boolean"}
 CUSTOM_API_KEY = ""  #@param {type:"string"}
 USE_GOOGLE_DRIVE_CACHE = False  #@param {type:"boolean"}
 USE_VLLM_FOR_A100_80GB = False  #@param {type:"boolean"}
@@ -305,6 +307,8 @@ if USE_VLLM_FOR_A100_80GB:
     engine_label = "vllm"
 else:
     backend_env["LD_LIBRARY_PATH"] = ":".join(LLAMA_LIB_DIRS + [backend_env.get("LD_LIBRARY_PATH", "")])
+    spec_cfg = DEFAULTS.get("speculative") or {}
+    effective_reasoning = "off" if REASONING_EFFORT == "off" else str(PROF["reasoning"])
     backend_cmd = [
         str(LLAMA_SERVER_BIN),
         "--model", str(MODEL_PRIMARY_PATH),
@@ -313,6 +317,8 @@ else:
         "--port", str(BACKEND_PORT),
         "--api-key", API_KEY,
         "--ctx-size", str(PROF["ctx_size"]),
+        "--batch-size", str(PROF.get("batch_size", 2048)),
+        "--ubatch-size", str(PROF.get("ubatch_size", 1024)),
         "--n-gpu-layers", str(PROF["n_gpu_layers"]),
         "--parallel", str(PROF["parallel"]),
         "--load-mode", str(PROF["load_mode"]),
@@ -322,7 +328,7 @@ else:
         "--cache-type-v", str(PROF["cache_type_v"]),
         "--fit", str(PROF["fit"]),
         "--jinja",
-        "--reasoning", str(PROF["reasoning"]),
+        "--reasoning", effective_reasoning,
         "--reasoning-format", str(PROF["reasoning_format"]),
         "--temp", str(SAMPLING["temperature"]),
         "--top-p", str(SAMPLING["top_p"]),
@@ -330,6 +336,12 @@ else:
         "--min-p", str(SAMPLING["min_p"]),
         "--presence-penalty", str(SAMPLING["presence_penalty"]),
     ]
+    if ENABLE_MTP_SPECULATIVE:
+        spec_type = str(spec_cfg.get("type", "draft-mtp"))
+        draft_n_max = int(PROF.get("spec_draft_n_max", spec_cfg.get("draft_n_max", 3)))
+        backend_cmd.extend(["--spec-type", spec_type, "--spec-draft-n-max", str(draft_n_max)])
+    if REASONING_EFFORT in ("xhigh", "high", "low", "off"):
+        backend_cmd.extend(["--chat-template-kwargs", json.dumps({"reasoning_effort": REASONING_EFFORT})])
     for ot in PROF.get("override_tensors", []):
         backend_cmd.extend(["-ot", str(ot)])
     for extra in PROF.get("extra_args", []):
@@ -378,6 +390,8 @@ proxy_env.update({
     "SERVED_MODEL_NAME": SERVED_MODEL,
     "ACTIVE_PROFILE": PROFILE,
     "ACTIVE_ENGINE": engine_label,
+    "PROXY_REASONING_EFFORT": REASONING_EFFORT,
+    "PROXY_MTP_ENABLED": "1" if ENABLE_MTP_SPECULATIVE else "0",
     "PROXY_HOST": PROXY_HOST,
     "PROXY_PORT": str(PROXY_PORT),
 })

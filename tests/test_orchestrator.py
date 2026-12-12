@@ -130,3 +130,53 @@ def test_parallel_batch_spec_and_english_prevalidation(tmp_path: Path) -> None:
     assert any("Strict English Rule" in e for e in errs)
 
 
+def test_speed_optimizations_in_profiles_and_llama_cmd() -> None:
+    import launch_server  # type: ignore
+
+    cfg = yaml.safe_load((ROOT / "config" / "profiles.yaml").read_text(encoding="utf-8"))
+    assert cfg["defaults"]["speculative"]["enabled"] is True
+    assert cfg["defaults"]["speculative"]["type"] == "draft-mtp"
+    assert cfg["defaults"]["reasoning_effort"] == "low"
+    assert cfg["profiles"]["free-t4-16gb"]["lazy_mode"] == "on"
+    assert cfg["profiles"]["pro-l4-24gb"]["lazy_mode"] == "off"
+    assert cfg["profiles"]["pro-l4-24gb"]["batch_size"] == 2048
+    assert cfg["profiles"]["pro-l4-24gb"]["ubatch_size"] == 1024
+
+    cmd = launch_server.build_llama_server_cmd(
+        Path("/bin/llama-server"),
+        Path("/models/qwen4.gguf"),
+        cfg["profiles"]["pro-l4-24gb"],
+        cfg["defaults"],
+        "qwen4_test_secret_key_1234567890",
+    )
+    assert "--spec-type" in cmd and "draft-mtp" in cmd
+    assert "--spec-draft-n-max" in cmd and "3" in cmd
+    assert "--batch-size" in cmd and "2048" in cmd
+    assert "--ubatch-size" in cmd and "1024" in cmd
+    assert "--chat-template-kwargs" in cmd
+    assert '{"reasoning_effort": "low"}' in cmd
+
+
+def test_auth_proxy_strips_thinking_when_reasoning_effort_off() -> None:
+    os.environ["PROXY_API_KEY"] = "qwen4_test_secret_key_1234567890"
+    os.environ["PROXY_REASONING_EFFORT"] = "off"
+    try:
+        import auth_compat_proxy  # type: ignore
+
+        importlib.reload(auth_compat_proxy)
+        norm = auth_compat_proxy._normalize_anthropic_payload(
+            {
+                "model": "claude-sonnet-4-6",
+                "max_tokens": 2048,
+                "thinking": {"type": "enabled", "budget_tokens": 1024},
+                "messages": [{"role": "user", "content": "hi"}],
+            }
+        )
+        assert "thinking" not in norm
+    except ModuleNotFoundError:
+        pytest.skip("fastapi/httpx not installed")
+    finally:
+        os.environ["PROXY_REASONING_EFFORT"] = "low"
+
+
+

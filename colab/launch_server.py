@@ -11,6 +11,7 @@ Anthropic edge proxy, and opens a Cloudflare HTTPS tunnel.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import secrets
@@ -143,8 +144,15 @@ def build_llama_server_cmd(
     profile: dict[str, Any],
     defaults: dict[str, Any],
     api_key: str,
+    *,
+    mtp_enabled: bool | None = None,
+    reasoning_effort: str | None = None,
 ) -> list[str]:
     sampling = defaults["sampling"]
+    spec_cfg = defaults.get("speculative") or {}
+    use_mtp = bool(spec_cfg.get("enabled", True)) if mtp_enabled is None else mtp_enabled
+    effort = (reasoning_effort or str(defaults.get("reasoning_effort", "low"))).strip().lower()
+    effective_reasoning = "off" if effort == "off" else str(profile["reasoning"])
     cmd = [
         str(server_bin),
         "--model",
@@ -159,6 +167,10 @@ def build_llama_server_cmd(
         api_key,
         "--ctx-size",
         str(profile["ctx_size"]),
+        "--batch-size",
+        str(profile.get("batch_size", 2048)),
+        "--ubatch-size",
+        str(profile.get("ubatch_size", 1024)),
         "--n-gpu-layers",
         str(profile["n_gpu_layers"]),
         "--parallel",
@@ -177,7 +189,7 @@ def build_llama_server_cmd(
         str(profile["fit"]),
         "--jinja",
         "--reasoning",
-        str(profile["reasoning"]),
+        effective_reasoning,
         "--reasoning-format",
         str(profile["reasoning_format"]),
         "--temp",
@@ -191,6 +203,12 @@ def build_llama_server_cmd(
         "--presence-penalty",
         str(sampling["presence_penalty"]),
     ]
+    if use_mtp:
+        spec_type = str(spec_cfg.get("type", "draft-mtp"))
+        draft_n_max = int(profile.get("spec_draft_n_max", spec_cfg.get("draft_n_max", 3)))
+        cmd.extend(["--spec-type", spec_type, "--spec-draft-n-max", str(draft_n_max)])
+    if effort in ("xhigh", "high", "low", "off"):
+        cmd.extend(["--chat-template-kwargs", json.dumps({"reasoning_effort": effort})])
     for ot in profile.get("override_tensors", []):
         cmd.extend(["-ot", str(ot)])
     for extra in profile.get("extra_args", []):
@@ -362,6 +380,8 @@ def main() -> int:
                 "SERVED_MODEL_NAME": str(defaults["served_model_name"]),
                 "ACTIVE_PROFILE": profile_name,
                 "ACTIVE_ENGINE": engine_label,
+                "PROXY_REASONING_EFFORT": str(defaults.get("reasoning_effort", "low")),
+                "PROXY_MTP_ENABLED": "1" if (defaults.get("speculative") or {}).get("enabled", True) else "0",
                 "PROXY_HOST": str(defaults["proxy_host"]),
                 "PROXY_PORT": str(defaults["proxy_port"]),
             }
