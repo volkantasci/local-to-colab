@@ -27,6 +27,7 @@ import difflib
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 import time
@@ -423,7 +424,7 @@ def main() -> int:
             return 1
 
     slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", args.task_name).strip("-").lower() or "task"
-    run_id = f"{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{slug}"
+    run_id = f"{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{slug}_{secrets.token_hex(2)}"
     audit_dir = AUDIT_ROOT / run_id
 
     claude_cmd = [
@@ -490,6 +491,7 @@ def main() -> int:
     pre_snap = get_git_snapshot(workspace_dir)
     pre_files = snapshot_workdir_files(workspace_dir, host_target_workdir) if str(rel_workdir) not in (".", "") else {}
     print(f"[dispatch] Run ID     : {run_id}")
+    print(f"[dispatch] Workspace  : {workspace_dir}")
     print(f"[dispatch] Container  : {container_name} (workdir={container_workdir})")
     print(f"[dispatch] Endpoint   : {base_url} (model={model}, profile={profile})")
     print(f"[dispatch] Dispatching English work order ({len(work_order)} chars) ...")

@@ -17,6 +17,7 @@ audit_logs/
 # Sandbox temporary artifacts (keep directory)
 sandbox/**
 !sandbox/.gitkeep
+.qwen4-worktrees/
 
 # Python
 __pycache__/

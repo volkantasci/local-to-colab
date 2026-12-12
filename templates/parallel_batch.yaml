@@ -1,0 +1,18 @@
+# Example batch specification for `qwen4-worker parallel --spec templates/parallel_batch.yaml --max-workers 2`
+# Every `task` entry MUST obey the Strict English Rule.
+tasks:
+  - task_name: module-alpha
+    workdir: sandbox/alpha
+    test_cmd: pytest -q
+    task: >-
+      Create alpha.py implementing slugify(text: str) -> str with lowercase ASCII
+      normalization and hyphen collapsing, plus comprehensive pytest tests in
+      test_alpha.py, and run pytest -q to verify all tests pass.
+
+  - task_name: module-beta
+    workdir: sandbox/beta
+    test_cmd: pytest -q
+    task: >-
+      Create beta.py implementing chunk_list(items: list, size: int) -> list[list]
+      raising ValueError when size <= 0, plus comprehensive pytest tests in
+      test_beta.py, and run pytest -q to verify all tests pass.

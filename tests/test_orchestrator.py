@@ -109,3 +109,24 @@ def test_combined_diff_captures_gitignored_sandbox_changes(tmp_path: Path) -> No
     assert "+x = 2" in diff_text
     assert "+y = 3" in diff_text
 
+
+def test_parallel_batch_spec_and_english_prevalidation(tmp_path: Path) -> None:
+    import parallel_dispatch  # noqa: E402
+
+    valid_spec = ROOT / "templates" / "parallel_batch.yaml"
+    tasks = parallel_dispatch.load_batch_spec(valid_spec)
+    assert len(tasks) == 2
+
+    bad_spec = tmp_path / "bad.yaml"
+    bad_spec.write_text(
+        "tasks:\n"
+        "  - task_name: bad-tr\n"
+        "    task: 'Lütfen yeni bir dosya oluştur ve birim testlerini çalıştır.'\n",
+        encoding="utf-8",
+    )
+    bad_tasks = parallel_dispatch.load_batch_spec(bad_spec)
+    ok, errs, _ = dispatch.validate_english_work_order(bad_tasks[0]["task"])
+    assert not ok
+    assert any("Strict English Rule" in e for e in errs)
+
+

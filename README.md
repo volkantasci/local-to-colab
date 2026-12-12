@@ -48,10 +48,23 @@ make health
 # 4. Run Phase 4 automated smoke tests (auth rejection, SSE streaming, Claude Code tool calling)
 make smoke-test
 
-# 5. Dispatch a strict-English work order & inspect the generated audit bundle
-python3 ./scripts/dispatch.py \
+# 5. Install global `qwen4-worker` CLI & Antigravity/Claude/OpenCode skills (one-time)
+make install-global
+
+# 6. Use from ANY project directory on your machine:
+cd ~/Projects/any-other-project
+qwen4-worker up --here        # or: qwen4-worker attach . (if Colab is already up)
+agy                           # or: claude / opencode — say "implement with qwen4-worker"
+
+# 7. Dispatch single or parallel strict-English work orders
+qwen4-worker dispatch \
   --task-name "demo-task" \
   --workdir "sandbox" \
   --test-cmd "pytest -q" \
   --task "Create hello.py and test_hello.py with unit tests and confirm pytest -q passes."
+
+qwen4-worker parallel --spec templates/parallel_batch.yaml --max-workers 2 --worktrees
+
+# 8. Stop Colab GPU when finished
+qwen4-worker down
 ```

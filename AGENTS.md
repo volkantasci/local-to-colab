@@ -77,6 +77,13 @@ python3 ./scripts/dispatch.py \
   --task-file path/to/work_order.en.md
 ```
 
+### Parallel multi-worker batch (disjoint dirs or isolated git worktrees)
+```bash
+qwen4-worker parallel --spec templates/parallel_batch.yaml --max-workers 2 --worktrees
+# After auditing and merging worktree branches:
+qwen4-worker clean-worktrees
+```
+
 ### Targeted revision order after audit
 ```bash
 python3 ./scripts/dispatch.py \

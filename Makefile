@@ -1,4 +1,4 @@
-.PHONY: help check-env build up down restart status health shell logs smoke-test dispatch rebuild-notebook colab-up colab-status colab-logs colab-down test
+.PHONY: help check-env build up down restart status health shell logs smoke-test dispatch rebuild-notebook colab-up colab-status colab-logs colab-down test install-global
 
 WORKER := ./scripts/worker.sh
 PYTHON := $(if $(wildcard .venv/bin/python),.venv/bin/python,python3)
@@ -19,6 +19,7 @@ help:
 	@echo "  make colab-status       Check remote Colab session & worker health"
 	@echo "  make colab-logs         Tail remote Colab backend/proxy/tunnel logs"
 	@echo "  make colab-down         Stop & release the remote Colab GPU VM"
+	@echo "  make install-global     Install global qwen4-worker CLI & agy/claude/opencode skills"
 	@echo "  make smoke-test         Run Phase 4 auth, SSE streaming & tool-calling tests"
 	@echo "  make rebuild-notebook   Regenerate colab/qwen4_colab_server.ipynb from source"
 	@echo "  make dispatch TASK='...' [WORKDIR=.] [TEST_CMD='...']"
@@ -64,6 +65,9 @@ colab-logs:
 
 colab-down:
 	@$(PYTHON) ./scripts/colab_remote.py down
+
+install-global:
+	@./scripts/install_global.sh
 
 smoke-test:
 	@$(PYTHON) ./scripts/smoke_test.py

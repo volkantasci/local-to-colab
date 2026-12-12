@@ -1,0 +1,271 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Global CLI entry point for Local-to-Colab Qwen 4 Supervisor-Worker Orchestrator.
+# Resolves symlinks cleanly so `~/.local/bin/qwen4-worker` works from ANY project directory.
+
+SOURCE="${BASH_SOURCE[0]}"
+while [ -L "${SOURCE}" ]; do
+  DIR="$(cd -P "$(dirname "${SOURCE}")" && pwd)"
+  SOURCE="$(readlink "${SOURCE}")"
+  [[ "${SOURCE}" != /* ]] && SOURCE="${DIR}/${SOURCE}"
+done
+SCRIPT_DIR="$(cd -P "$(dirname "${SOURCE}")" && pwd)"
+ORCH_DIR="$(cd -P "${SCRIPT_DIR}/.." && pwd)"
+ENV_FILE="${ORCH_DIR}/.env"
+
+if [ -x "${ORCH_DIR}/.venv/bin/python" ]; then
+  PY="${ORCH_DIR}/.venv/bin/python"
+else
+  PY="python3"
+fi
+
+export PATH="${HOME}/.local/bin:${PATH}"
+
+ensure_env() {
+  if [ ! -f "${ENV_FILE}" ]; then
+    cp "${ORCH_DIR}/.env.example" "${ENV_FILE}"
+  fi
+}
+
+get_env_val() {
+  local key="$1"
+  ensure_env
+  "${PY}" - "${ENV_FILE}" "${key}" <<'PY'
+import sys
+from pathlib import Path
+env_path, key = Path(sys.argv[1]), sys.argv[2]
+for raw in env_path.read_text(encoding="utf-8").splitlines():
+    s = raw.strip()
+    if not s or s.startswith("#") or "=" not in s:
+        continue
+    k, v = s.split("=", 1)
+    if k.strip() == key:
+        v = v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+            v = v[1:-1]
+        print(v)
+        break
+PY
+}
+
+set_env_val() {
+  local key="$1"
+  local val="$2"
+  ensure_env
+  "${PY}" - "${ENV_FILE}" "${key}" "${val}" <<'PY'
+import re, sys
+from pathlib import Path
+env_path, key, val = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+lines = env_path.read_text(encoding="utf-8").splitlines()
+updated = False
+out = []
+for line in lines:
+    if re.match(rf"^{re.escape(key)}=", line):
+        out.append(f"{key}={val}")
+        updated = True
+    else:
+        out.append(line)
+if not updated:
+    out.append(f"{key}={val}")
+env_path.write_text("\n".join(out) + "\n", encoding="utf-8")
+PY
+}
+
+cmd_attach() {
+  local target="${1:-.}"
+  if [ ! -d "${target}" ]; then
+    echo "[qwen4-worker] ERROR: Directory does not exist: ${target}" >&2
+    exit 2
+  fi
+  local abs_target
+  abs_target="$(cd "${target}" && pwd -P)"
+  local current
+  current="$(get_env_val WORKSPACE_DIR)"
+
+  set_env_val "WORKSPACE_DIR" "${abs_target}"
+  echo "[qwen4-worker] Attached WORKSPACE_DIR=${abs_target} (previous: ${current:-none})"
+  "${ORCH_DIR}/scripts/worker.sh" restart
+}
+
+cmd_up() {
+  local attach_here=0
+  local pass_args=()
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --here)
+        attach_here=1
+        shift
+        ;;
+      *)
+        pass_args+=("$1")
+        shift
+        ;;
+    esac
+  done
+
+  if [ "${attach_here}" -eq 1 ]; then
+    local abs_cwd
+    abs_cwd="$(pwd -P)"
+    set_env_val "WORKSPACE_DIR" "${abs_cwd}"
+    echo "[qwen4-worker] Pre-attached WORKSPACE_DIR=${abs_cwd}"
+  fi
+  exec "${PY}" "${ORCH_DIR}/scripts/colab_remote.py" up "${pass_args[@]}"
+}
+
+cmd_down() {
+  exec "${PY}" "${ORCH_DIR}/scripts/colab_remote.py" down "$@"
+}
+
+cmd_status() {
+  echo "=== Attached Host Workspace ==="
+  echo "  WORKSPACE_DIR=$(get_env_val WORKSPACE_DIR)"
+  echo "  COLAB_PROFILE=$(get_env_val COLAB_PROFILE)"
+  echo ""
+  exec "${PY}" "${ORCH_DIR}/scripts/colab_remote.py" status "$@"
+}
+
+cmd_health() {
+  echo "=== Attached Host Workspace ==="
+  echo "  WORKSPACE_DIR=$(get_env_val WORKSPACE_DIR)"
+  exec "${ORCH_DIR}/scripts/worker.sh" health
+}
+
+cmd_logs() {
+  if [ "${1:-}" = "--container" ]; then
+    shift
+    exec "${ORCH_DIR}/scripts/worker.sh" logs "$@"
+  fi
+  exec "${PY}" "${ORCH_DIR}/scripts/colab_remote.py" logs "$@"
+}
+
+cmd_dispatch() {
+  local auto_attach=0
+  local has_workdir=0
+  local pass_args=()
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --auto-attach)
+        auto_attach=1
+        shift
+        ;;
+      --workdir|--workdir=*)
+        has_workdir=1
+        pass_args+=("$1")
+        shift
+        ;;
+      *)
+        pass_args+=("$1")
+        shift
+        ;;
+    esac
+  done
+
+  local cwd_abs ws_abs
+  cwd_abs="$(pwd -P)"
+  ws_abs="$(get_env_val WORKSPACE_DIR)"
+
+  # Check if current directory is inside mounted WORKSPACE_DIR
+  local rel_subdir=""
+  if [ -n "${ws_abs}" ] && [[ "${cwd_abs}" == "${ws_abs}" || "${cwd_abs}" == "${ws_abs}/"* ]]; then
+    if [ "${cwd_abs}" = "${ws_abs}" ]; then
+      rel_subdir="."
+    else
+      rel_subdir="${cwd_abs#"${ws_abs}/"}"
+    fi
+  else
+    if [ "${auto_attach}" -eq 1 ]; then
+      local attach_root="${cwd_abs}"
+      if git rev-parse --show-toplevel >/dev/null 2>&1; then
+        attach_root="$(git rev-parse --show-toplevel)"
+      fi
+      cmd_attach "${attach_root}"
+      ws_abs="${attach_root}"
+      if [ "${cwd_abs}" = "${ws_abs}" ]; then
+        rel_subdir="."
+      else
+        rel_subdir="${cwd_abs#"${ws_abs}/"}"
+      fi
+    elif [ "${has_workdir}" -eq 0 ]; then
+      echo "[qwen4-worker] ERROR: Current directory '${cwd_abs}' is NOT inside mounted WORKSPACE_DIR '${ws_abs}'." >&2
+      echo "[qwen4-worker] Run 'qwen4-worker attach .' first (or pass --auto-attach)." >&2
+      exit 2
+    fi
+  fi
+
+  if [ "${has_workdir}" -eq 0 ] && [ -n "${rel_subdir}" ]; then
+    pass_args=("--workdir" "${rel_subdir}" "${pass_args[@]}")
+  fi
+
+  exec "${PY}" "${ORCH_DIR}/scripts/dispatch.py" --env-file "${ENV_FILE}" "${pass_args[@]}"
+}
+
+cmd_parallel() {
+  exec "${PY}" "${ORCH_DIR}/scripts/parallel_dispatch.py" --env-file "${ENV_FILE}" "$@"
+}
+
+cmd_clean_worktrees() {
+  local target="${1:-$(get_env_val WORKSPACE_DIR)}"
+  local wt_root="${target}/.qwen4-worktrees"
+  if [ ! -d "${wt_root}" ]; then
+    echo "[qwen4-worker] No worktrees directory found at ${wt_root}."
+    return 0
+  fi
+  echo "[qwen4-worker] Pruning git worktrees under ${wt_root} ..."
+  for d in "${wt_root}"/*; do
+    [ -d "${d}" ] || continue
+    git -C "${target}" worktree remove --force "${d}" 2>/dev/null || rm -rf "${d}"
+  done
+  git -C "${target}" worktree prune 2>/dev/null || true
+  rmdir "${wt_root}" 2>/dev/null || true
+  echo "[qwen4-worker] Worktrees cleaned."
+}
+
+usage() {
+  cat <<'EOF'
+qwen4-worker — Global CLI for Local-to-Colab Qwen 4 Supervisor-Worker Orchestrator
+
+Usage: qwen4-worker <command> [args...]
+
+Commands (run from ANY project directory):
+  attach [DIR]            Mount DIR (default: .) into Podman /workspace (~1s, keeps Colab running)
+  up [--here] [--profile] Provision Colab GPU, boot Qwen 4, sync .env & restart Podman worker
+  down                    Stop and release Colab GPU VM (stops compute billing)
+  status                  Show attached workspace, Podman worker, and Colab sessions
+  health                  Check Podman worker + Colab Qwen 4 /health
+  logs [--container]      Tail remote Colab logs (or local Podman logs with --container)
+  shell                   Open interactive bash shell inside Podman worker at /workspace
+  smoke-test              Run Phase 4 auth, SSE streaming & tool-calling smoke tests
+  dispatch [args...]      Dispatch a strict-English work order (supports --auto-attach)
+  parallel [args...]      Run multiple English work orders concurrently (--spec, --worktrees)
+  clean-worktrees [DIR]   Remove temporary .qwen4-worktrees/ created by parallel mode
+  where                   Print attached WORKSPACE_DIR and orchestrator repo path
+EOF
+}
+
+subcmd="${1:-help}"
+shift || true
+
+case "${subcmd}" in
+  attach)          cmd_attach "$@" ;;
+  up)              cmd_up "$@" ;;
+  down)            cmd_down "$@" ;;
+  status)          cmd_status "$@" ;;
+  health)          cmd_health "$@" ;;
+  logs)            cmd_logs "$@" ;;
+  shell)           exec "${ORCH_DIR}/scripts/worker.sh" shell "$@" ;;
+  smoke-test)      exec "${PY}" "${ORCH_DIR}/scripts/smoke_test.py" --env-file "${ENV_FILE}" "$@" ;;
+  dispatch)        cmd_dispatch "$@" ;;
+  parallel)        cmd_parallel "$@" ;;
+  clean-worktrees) cmd_clean_worktrees "$@" ;;
+  where)
+    echo "ORCHESTRATOR_DIR=${ORCH_DIR}"
+    echo "WORKSPACE_DIR=$(get_env_val WORKSPACE_DIR)"
+    ;;
+  help|-h|--help)  usage ;;
+  *)
+    echo "Unknown command: ${subcmd}" >&2
+    usage >&2
+    exit 2
+    ;;
+esac
