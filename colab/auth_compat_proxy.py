@@ -34,7 +34,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("qwen4-auth-proxy")
 
-UPSTREAM_BASE_URL = os.environ.get("UPSTREAM_BASE_URL", "http://127.0.0.1:8081").rstrip("/")
+UPSTREAM_BASE_URL = os.environ.get("UPSTREAM_BASE_URL", "http://127.0.0.1:18081").rstrip("/")
 UPSTREAM_API_KEY = os.environ.get("UPSTREAM_API_KEY", "")
 PROXY_API_KEY = os.environ.get("PROXY_API_KEY", "")
 SERVED_MODEL_NAME = os.environ.get("SERVED_MODEL_NAME", "qwen4-35b-a3b")
@@ -466,5 +466,5 @@ if __name__ == "__main__":
     import uvicorn
 
     host = os.environ.get("PROXY_HOST", "127.0.0.1")
-    port = int(os.environ.get("PROXY_PORT", "8080"))
+    port = int(os.environ.get("PROXY_PORT", "18080"))
     uvicorn.run(app, host=host, port=port, log_level=os.environ.get("PROXY_LOG_LEVEL", "info").lower())

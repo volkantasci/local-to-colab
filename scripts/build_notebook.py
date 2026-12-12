@@ -253,11 +253,26 @@ else:
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
+
+
+def _pick_free_port(host: str, preferred: int) -> int:
+    for p in (preferred, *range(preferred + 10, preferred + 100)):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind((host, p))
+                return p
+            except OSError:
+                continue
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind((host, 0))
+        return int(s.getsockname()[1])
+
 
 # Clean up any prior background server processes from earlier cell runs
 for pat in ("llama-server", "auth_compat_proxy.py", "cloudflared", "vllm.entrypoints"):
@@ -265,9 +280,12 @@ for pat in ("llama-server", "auth_compat_proxy.py", "cloudflared", "vllm.entrypo
 time.sleep(2)
 
 BACKEND_HOST = str(DEFAULTS["backend_host"])
-BACKEND_PORT = int(DEFAULTS["backend_port"])
+BACKEND_PORT = _pick_free_port(BACKEND_HOST, int(DEFAULTS["backend_port"]))
 PROXY_HOST = str(DEFAULTS["proxy_host"])
-PROXY_PORT = int(DEFAULTS["proxy_port"])
+PROXY_PORT = _pick_free_port(PROXY_HOST, int(DEFAULTS["proxy_port"]))
+if PROXY_PORT == BACKEND_PORT:
+    PROXY_PORT = _pick_free_port(PROXY_HOST, BACKEND_PORT + 1)
+print(f"Bound ports -> backend={BACKEND_HOST}:{BACKEND_PORT}, proxy={PROXY_HOST}:{PROXY_PORT}")
 SAMPLING = DEFAULTS["sampling"]
 
 backend_env = os.environ.copy()

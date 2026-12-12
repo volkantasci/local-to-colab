@@ -16,9 +16,9 @@ defaults:
   llama_cpp_release: b13171
   llama_cpp_cuda_variant: ubuntu-cuda-12.8-x64
   backend_host: 127.0.0.1
-  backend_port: 8081
+  backend_port: 18081
   proxy_host: 127.0.0.1
-  proxy_port: 8080
+  proxy_port: 18080
   # Official Qwen4-35B-A3B recommended sampling defaults (thinking mode)
   sampling:
     temperature: 1.0

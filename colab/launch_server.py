@@ -16,6 +16,7 @@ import re
 import secrets
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tarfile
@@ -30,6 +31,19 @@ import yaml
 ROOT_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_PROFILES_PATH = ROOT_DIR / "config" / "profiles.yaml"
 DEFAULT_PROXY_SCRIPT = Path(__file__).resolve().parent / "auth_compat_proxy.py"
+
+
+def pick_free_port(host: str, preferred: int) -> int:
+    for p in (preferred, *range(preferred + 10, preferred + 100)):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind((host, p))
+                return p
+            except OSError:
+                continue
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind((host, 0))
+        return int(s.getsockname()[1])
 
 
 def detect_gpu() -> tuple[str, float]:
@@ -264,7 +278,11 @@ def main() -> int:
     args = parser.parse_args()
 
     cfg = yaml.safe_load(args.profiles_file.read_text(encoding="utf-8"))
-    defaults = cfg["defaults"]
+    defaults = dict(cfg["defaults"])
+    defaults["backend_port"] = pick_free_port(str(defaults["backend_host"]), int(defaults["backend_port"]))
+    defaults["proxy_port"] = pick_free_port(str(defaults["proxy_host"]), int(defaults["proxy_port"]))
+    if defaults["proxy_port"] == defaults["backend_port"]:
+        defaults["proxy_port"] = pick_free_port(str(defaults["proxy_host"]), int(defaults["backend_port"]) + 1)
     profile_name = args.profile or cfg["default_profile"]
     if profile_name not in cfg["profiles"]:
         raise SystemExit(f"Unknown profile '{profile_name}'. Available: {list(cfg['profiles'].keys())}")
@@ -313,8 +331,11 @@ def main() -> int:
             model_path = download_gguf_shards(profile, args.models_dir, args.hf_token)
             backend_cmd = build_llama_server_cmd(server_bin, model_path, profile, defaults, api_key)
             backend_env = os.environ.copy()
-            lib_dir = str(server_bin.parent)
-            backend_env["LD_LIBRARY_PATH"] = f"{lib_dir}:{backend_env.get('LD_LIBRARY_PATH', '')}"
+            llama_root = server_bin.parent.parent if server_bin.parent.name == "bin" else server_bin.parent
+            lib_dirs = sorted({str(p.parent) for p in llama_root.rglob("*.so*")})
+            if str(server_bin.parent) not in lib_dirs:
+                lib_dirs.insert(0, str(server_bin.parent))
+            backend_env["LD_LIBRARY_PATH"] = ":".join(lib_dirs + [backend_env.get("LD_LIBRARY_PATH", "")])
             engine_label = "llama_cpp"
 
         backend_log = logs_dir / "backend.log"
