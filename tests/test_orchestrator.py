@@ -95,3 +95,17 @@ def test_auth_proxy_helpers_normalize_payload_and_enforce_key() -> None:
     assert norm["thinking"]["type"] == "enabled"
     assert norm["thinking"]["budget_tokens"] >= 1024
     assert "context_management" not in norm
+
+
+def test_combined_diff_captures_gitignored_sandbox_changes(tmp_path: Path) -> None:
+    empty_git = {"is_git": False, "head": None, "status_lines": [], "untracked": [], "modified": []}
+    pre_files = {"sandbox/demo/app.py": "x = 1\n"}
+    post_files = {"sandbox/demo/app.py": "x = 2\n", "sandbox/demo/new.py": "y = 3\n"}
+    diff_text, changed = dispatch.build_combined_diff(
+        tmp_path, empty_git, empty_git, pre_files=pre_files, post_files=post_files
+    )
+    assert changed == ["sandbox/demo/app.py", "sandbox/demo/new.py"]
+    assert "-x = 1" in diff_text
+    assert "+x = 2" in diff_text
+    assert "+y = 3" in diff_text
+

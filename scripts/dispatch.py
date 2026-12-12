@@ -178,43 +178,95 @@ def get_git_snapshot(repo_dir: Path) -> dict[str, Any]:
     }
 
 
-def build_combined_diff(repo_dir: Path, pre_snap: dict[str, Any], post_snap: dict[str, Any]) -> tuple[str, list[str]]:
-    """Build a complete unified diff including tracked modifications AND newly created untracked files."""
-    if not post_snap["is_git"]:
-        return "# Workspace is not a git repository; diff unavailable.\n", []
+IGNORE_WALK_DIRS = {".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "node_modules", ".venv"}
 
+
+def snapshot_workdir_files(repo_dir: Path, workdir: Path) -> dict[str, str]:
+    """Capture relative-path -> text snapshot of files inside target workdir (handles gitignored sandboxes)."""
+    snap: dict[str, str] = {}
+    if not workdir.exists():
+        return snap
+    for root, dirs, files in os.walk(workdir):
+        dirs[:] = sorted(d for d in dirs if d not in IGNORE_WALK_DIRS)
+        root_path = Path(root)
+        for fname in sorted(files):
+            if fname.endswith((".pyc", ".pyo")):
+                continue
+            fpath = root_path / fname
+            try:
+                if fpath.stat().st_size > 2 * 1024 * 1024:
+                    continue
+                rel = fpath.relative_to(repo_dir).as_posix()
+                snap[rel] = fpath.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+    return snap
+
+
+def build_combined_diff(
+    repo_dir: Path,
+    pre_snap: dict[str, Any],
+    post_snap: dict[str, Any],
+    pre_files: dict[str, str] | None = None,
+    post_files: dict[str, str] | None = None,
+) -> tuple[str, list[str]]:
+    """Build a complete unified diff including tracked modifications, untracked files, and gitignored workdir edits."""
     parts: list[str] = []
-    diff_proc = run_host_cmd(["git", "diff", "--no-color"], repo_dir)
-    if diff_proc.stdout.strip():
-        parts.append(diff_proc.stdout)
+    covered_paths: set[str] = set()
 
-    staged_proc = run_host_cmd(["git", "diff", "--cached", "--no-color"], repo_dir)
-    if staged_proc.stdout.strip():
-        parts.append("# --- STAGED DIFF ---\n" + staged_proc.stdout)
+    if post_snap["is_git"]:
+        diff_proc = run_host_cmd(["git", "diff", "--no-color"], repo_dir)
+        if diff_proc.stdout.strip():
+            parts.append(diff_proc.stdout)
+        covered_paths.update(post_snap.get("modified", []))
 
-    pre_untracked = set(pre_snap.get("untracked", []))
-    new_untracked = [p for p in post_snap.get("untracked", []) if p not in pre_untracked]
-    # Also include any untracked files inside sandbox/ even if pre-existing when requested
-    for rel_path in new_untracked:
-        full_path = repo_dir / rel_path
-        if not full_path.is_file():
-            continue
-        try:
-            content = full_path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
-            udiff = "".join(
-                difflib.unified_diff(
-                    [],
-                    content,
-                    fromfile="/dev/null",
-                    tofile=f"b/{rel_path}",
+        staged_proc = run_host_cmd(["git", "diff", "--cached", "--no-color"], repo_dir)
+        if staged_proc.stdout.strip():
+            parts.append("# --- STAGED DIFF ---\n" + staged_proc.stdout)
+
+        pre_untracked = set(pre_snap.get("untracked", []))
+        new_untracked = [p for p in post_snap.get("untracked", []) if p not in pre_untracked]
+        for rel_path in new_untracked:
+            covered_paths.add(rel_path)
+            full_path = repo_dir / rel_path
+            if not full_path.is_file():
+                continue
+            try:
+                content = full_path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+                udiff = "".join(
+                    difflib.unified_diff(
+                        [],
+                        content,
+                        fromfile="/dev/null",
+                        tofile=f"b/{rel_path}",
+                    )
                 )
-            )
-            if udiff:
-                parts.append(f"diff --git a/{rel_path} b/{rel_path}\nnew file\n{udiff}")
-        except Exception as exc:
-            parts.append(f"# Could not diff new file {rel_path}: {exc}\n")
+                if udiff:
+                    parts.append(f"diff --git a/{rel_path} b/{rel_path}\nnew file\n{udiff}")
+            except Exception as exc:
+                parts.append(f"# Could not diff new file {rel_path}: {exc}\n")
 
-    changed = sorted(set(post_snap.get("modified", [])) | set(new_untracked))
+    # Also diff target workdir filesystem snapshot (captures edits inside gitignored directories like sandbox/)
+    pre_map = pre_files or {}
+    post_map = post_files or {}
+    for rel_path in sorted(set(pre_map) | set(post_map)):
+        if rel_path in covered_paths:
+            continue
+        before = pre_map.get(rel_path)
+        after = post_map.get(rel_path)
+        if before == after:
+            continue
+        covered_paths.add(rel_path)
+        from_lines = [] if before is None else before.splitlines(keepends=True)
+        to_lines = [] if after is None else after.splitlines(keepends=True)
+        from_name = "/dev/null" if before is None else f"a/{rel_path}"
+        to_name = "/dev/null" if after is None else f"b/{rel_path}"
+        udiff = "".join(difflib.unified_diff(from_lines, to_lines, fromfile=from_name, tofile=to_name))
+        if udiff:
+            header = "new file\n" if before is None else ("deleted file\n" if after is None else "")
+            parts.append(f"diff --git a/{rel_path} b/{rel_path}\n{header}{udiff}")
+
+    changed = sorted(covered_paths)
     return "\n".join(parts) if parts else "# No file changes detected.\n", changed
 
 
@@ -434,7 +486,9 @@ def main() -> int:
     work_order_path = audit_dir / "work_order.en.md"
     work_order_path.write_text(work_order, encoding="utf-8")
 
+    host_target_workdir = (workspace_dir / rel_workdir).resolve()
     pre_snap = get_git_snapshot(workspace_dir)
+    pre_files = snapshot_workdir_files(workspace_dir, host_target_workdir) if str(rel_workdir) not in (".", "") else {}
     print(f"[dispatch] Run ID     : {run_id}")
     print(f"[dispatch] Container  : {container_name} (workdir={container_workdir})")
     print(f"[dispatch] Endpoint   : {base_url} (model={model}, profile={profile})")
@@ -477,9 +531,12 @@ def main() -> int:
         encoding="utf-8",
     )
 
-    # Capture git diff & newly created files
+    # Capture git diff, newly created untracked files, and gitignored workdir diffs
     post_snap = get_git_snapshot(workspace_dir)
-    diff_text, changed_files = build_combined_diff(workspace_dir, pre_snap, post_snap)
+    post_files = snapshot_workdir_files(workspace_dir, host_target_workdir) if str(rel_workdir) not in (".", "") else {}
+    diff_text, changed_files = build_combined_diff(
+        workspace_dir, pre_snap, post_snap, pre_files=pre_files, post_files=post_files
+    )
     diff_path = audit_dir / "changes.diff"
     diff_path.write_text(diff_text, encoding="utf-8")
 

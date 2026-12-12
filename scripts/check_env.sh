@@ -19,7 +19,11 @@ echo "=== Supervisor & Colab CLIs ==="
 export PATH="${HOME}/.local/bin:${PATH}"
 for cli in agy claude opencode colab; do
   if command -v "${cli}" >/dev/null 2>&1; then
-    ver="$("${cli}" --version 2>&1 | head -n 1 || "${cli}" version 2>&1 | head -n 1 || echo 'installed')"
+    if [ "${cli}" = "colab" ]; then
+      ver="$("${cli}" version 2>&1 | head -n 1 || echo 'installed')"
+    else
+      ver="$("${cli}" --version 2>&1 | head -n 1 || echo 'installed')"
+    fi
     printf "  [OK] %-10s %s\n" "${cli}" "${ver}"
   else
     printf "  [OPT] %-10s not installed\n" "${cli}"
