@@ -88,10 +88,10 @@ profiles:
     estimated_vram_gb: 21.3
     ctx_size: 65536
     batch_size: 2048
-    ubatch_size: 1024
+    ubatch_size: 512
     n_gpu_layers: 99
     parallel: 2
-    load_mode: mmap
+    load_mode: none
     lazy_mode: "off"
     spec_draft_n_max: 3
     override_tensors:
@@ -126,7 +126,7 @@ profiles:
     ubatch_size: 1024
     n_gpu_layers: 99
     parallel: 2
-    load_mode: mmap
+    load_mode: none
     lazy_mode: "off"
     spec_draft_n_max: 3
     override_tensors:

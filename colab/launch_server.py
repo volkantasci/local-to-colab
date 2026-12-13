@@ -153,6 +153,8 @@ def build_llama_server_cmd(
     use_mtp = bool(spec_cfg.get("enabled", True)) if mtp_enabled is None else mtp_enabled
     effort = (reasoning_effort or str(defaults.get("reasoning_effort", "low"))).strip().lower()
     effective_reasoning = "off" if effort == "off" else str(profile["reasoning"])
+    has_cpu_override = bool(profile.get("override_tensors"))
+    effective_load_mode = "none" if (str(profile["lazy_mode"]) == "off" and has_cpu_override) else str(profile["load_mode"])
     cmd = [
         str(server_bin),
         "--model",
@@ -170,13 +172,13 @@ def build_llama_server_cmd(
         "--batch-size",
         str(profile.get("batch_size", 2048)),
         "--ubatch-size",
-        str(profile.get("ubatch_size", 1024)),
+        str(profile.get("ubatch_size", 512)),
         "--n-gpu-layers",
         str(profile["n_gpu_layers"]),
         "--parallel",
         str(profile["parallel"]),
         "--load-mode",
-        str(profile["load_mode"]),
+        effective_load_mode,
         "--lazy-mode",
         str(profile["lazy_mode"]),
         "--flash-attn",

@@ -223,6 +223,9 @@ def cmd_up(args: argparse.Namespace) -> int:
     }
     if os.environ.get("HF_TOKEN"):
         remote_env["HF_TOKEN"] = os.environ["HF_TOKEN"]
+    if env.get("CLOUDFLARE_TUNNEL_TOKEN") and env.get("CLOUDFLARE_TUNNEL_URL"):
+        remote_env["CLOUDFLARE_TUNNEL_TOKEN"] = env["CLOUDFLARE_TUNNEL_TOKEN"]
+        remote_env["CLOUDFLARE_TUNNEL_URL"] = env["CLOUDFLARE_TUNNEL_URL"]
 
     exec_cmd = [colab_bin, f"--auth={args.auth}", "exec", "-s", session, "--timeout", "900"]
     for k, v in remote_env.items():

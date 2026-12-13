@@ -139,8 +139,9 @@ def test_speed_optimizations_in_profiles_and_llama_cmd() -> None:
     assert cfg["defaults"]["reasoning_effort"] == "low"
     assert cfg["profiles"]["free-t4-16gb"]["lazy_mode"] == "on"
     assert cfg["profiles"]["pro-l4-24gb"]["lazy_mode"] == "off"
+    assert cfg["profiles"]["pro-l4-24gb"]["load_mode"] == "none"
     assert cfg["profiles"]["pro-l4-24gb"]["batch_size"] == 2048
-    assert cfg["profiles"]["pro-l4-24gb"]["ubatch_size"] == 1024
+    assert cfg["profiles"]["pro-l4-24gb"]["ubatch_size"] == 512
 
     cmd = launch_server.build_llama_server_cmd(
         Path("/bin/llama-server"),
@@ -152,7 +153,8 @@ def test_speed_optimizations_in_profiles_and_llama_cmd() -> None:
     assert "--spec-type" in cmd and "draft-mtp" in cmd
     assert "--spec-draft-n-max" in cmd and "3" in cmd
     assert "--batch-size" in cmd and "2048" in cmd
-    assert "--ubatch-size" in cmd and "1024" in cmd
+    assert "--ubatch-size" in cmd and "512" in cmd
+    assert "--load-mode" in cmd and "none" in cmd
     assert "--chat-template-kwargs" in cmd
     assert '{"reasoning_effort": "low"}' in cmd
 
@@ -229,6 +231,12 @@ def test_vram_estimator_flags_oom_and_ram_warnings() -> None:
     est_l4 = colab_config.estimate_vram_and_speed(safe_l4)
     assert est_l4["status"] == "SAFE"
     assert est_l4["ram_warning"] == ""
+
+    oom_l4_ubatch = colab_config.resolve_config(
+        cli_overrides={"profile": "pro-l4-24gb", "ctx_size": 131072, "ubatch_size": 1024, "parallel": 2, "enable_mtp": True},
+        env_dict={},
+    )
+    assert colab_config.estimate_vram_and_speed(oom_l4_ubatch)["status"] == "OOM_RISK"
 
     oom_t4 = colab_config.resolve_config(
         cli_overrides={"profile": "free-t4-16gb", "quant": "UD-Q8_K_XL", "lazy_mode": "off"},

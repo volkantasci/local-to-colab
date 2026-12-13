@@ -249,6 +249,9 @@ def main() -> int:
             raise FileNotFoundError(f"Primary GGUF shard missing: {primary_path}")
 
         effective_reasoning = "off" if reasoning_effort == "off" else str(prof["reasoning"])
+        # llama.cpp recommends --load-mode none when CPU tensor overrides are used with lazy_mode=off
+        has_cpu_override = bool(prof.get("override_tensors"))
+        effective_load_mode = "none" if (prof["lazy_mode"] == "off" and has_cpu_override) else "mmap"
         backend_cmd = [
             str(server_bin),
             "--model", str(primary_path),
@@ -258,10 +261,10 @@ def main() -> int:
             "--api-key", api_key,
             "--ctx-size", str(prof["ctx_size"]),
             "--batch-size", str(prof.get("batch_size", 2048)),
-            "--ubatch-size", str(prof.get("ubatch_size", 1024)),
+            "--ubatch-size", str(prof.get("ubatch_size", 512)),
             "--n-gpu-layers", str(prof["n_gpu_layers"]),
             "--parallel", str(prof["parallel"]),
-            "--load-mode", str(prof["load_mode"]),
+            "--load-mode", effective_load_mode,
             "--lazy-mode", str(prof["lazy_mode"]),
             "--flash-attn", str(prof["flash_attn"]),
             "--cache-type-k", str(prof["cache_type_k"]),
@@ -373,26 +376,61 @@ def main() -> int:
     print("[bootstrap] Security check PASSED: unauthenticated requests rejected (HTTP 401).", flush=True)
 
     cf_log = LOGS_DIR / "cloudflared.log"
-    cf_proc = subprocess.Popen(
-        [str(cf_bin), "tunnel", "--no-autoupdate", "--url", f"http://{proxy_host}:{proxy_port}"],
-        stdin=subprocess.DEVNULL,
-        stdout=cf_log.open("w", encoding="utf-8"),
-        stderr=subprocess.STDOUT,
-        start_new_session=True,
-    )
+    cf_token = os.environ.get("CLOUDFLARE_TUNNEL_TOKEN", "").strip()
+    cf_static_url = os.environ.get("CLOUDFLARE_TUNNEL_URL", "").strip().rstrip("/")
     public_url = ""
-    pat = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
-    for _ in range(60):
+    cf_proc = None
+
+    if cf_token and cf_static_url:
+        print(f"[bootstrap] Starting named Cloudflare Tunnel -> {cf_static_url} ...", flush=True)
+        cf_proc = subprocess.Popen(
+            [str(cf_bin), "tunnel", "--no-autoupdate", "run", "--token", cf_token],
+            stdin=subprocess.DEVNULL,
+            stdout=cf_log.open("w", encoding="utf-8"),
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        time.sleep(4)
         if cf_proc.poll() is not None:
             print(cf_log.read_text(encoding="utf-8", errors="ignore")[-2000:], flush=True)
-            raise RuntimeError(f"cloudflared exited early with code {cf_proc.returncode}")
-        m = pat.search(cf_log.read_text(encoding="utf-8", errors="ignore"))
-        if m:
-            public_url = m.group(0)
-            break
-        time.sleep(1)
-    if not public_url:
-        raise TimeoutError("Timed out extracting Cloudflare tunnel URL.")
+            raise RuntimeError(f"Named cloudflared tunnel exited early with code {cf_proc.returncode}")
+        public_url = cf_static_url
+    else:
+        pat = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
+        max_attempts = 4
+        for attempt in range(1, max_attempts + 1):
+            subprocess.run(["pkill", "-f", "cloudflared"], stderr=subprocess.DEVNULL)
+            time.sleep(1)
+            cf_proc = subprocess.Popen(
+                [str(cf_bin), "tunnel", "--no-autoupdate", "--url", f"http://{proxy_host}:{proxy_port}"],
+                stdin=subprocess.DEVNULL,
+                stdout=cf_log.open("w", encoding="utf-8"),
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            for _ in range(30):
+                if cf_proc.poll() is not None:
+                    break
+                m = pat.search(cf_log.read_text(encoding="utf-8", errors="ignore"))
+                if m:
+                    public_url = m.group(0)
+                    break
+                time.sleep(1)
+            if public_url:
+                break
+            tail = cf_log.read_text(encoding="utf-8", errors="ignore")[-600:]
+            print(f"[bootstrap] cloudflared attempt {attempt}/{max_attempts} failed: {tail.strip()}", flush=True)
+            if attempt < max_attempts:
+                backoff = attempt * 4
+                print(f"[bootstrap] Retrying cloudflared quick tunnel in {backoff}s ...", flush=True)
+                time.sleep(backoff)
+
+        if not public_url:
+            raise RuntimeError(
+                "Cloudflare Quick Tunnel failed after retries (trycloudflare.com 429 rate-limit on shared Colab IP). "
+                "Wait ~30s and retry `qwen4-worker up`, or set CLOUDFLARE_TUNNEL_TOKEN + CLOUDFLARE_TUNNEL_URL in .env "
+                "for a permanent zero-429 Named Cloudflare Tunnel."
+            )
 
     payload = {
         "profile": profile_name,

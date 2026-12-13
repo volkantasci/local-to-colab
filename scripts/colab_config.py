@@ -335,8 +335,9 @@ def validate_config(cfg: EffectiveColabConfig) -> None:
 
 def estimate_vram_and_speed(cfg: EffectiveColabConfig) -> dict[str, Any]:
     """
-    Estimate VRAM footprint and decode speed calibrated against live NVIDIA L4 telemetry
-    (UD-IQ4_XS 19.11 GB + 64K q8_0 KV + CUDA graph overhead measured at 19.66 GiB / 20,132 MiB).
+    Estimate VRAM footprint and decode speed empirically calibrated against live NVIDIA L4 telemetry:
+      - UD-IQ4_XS (19.11 GB) + 64K q8_0 KV + parallel=1 + ubatch=512 (no MTP) = 19.66 GiB
+      - UD-IQ4_XS (19.11 GB) + 131K q8_0 KV + parallel=2 + ubatch=1024 + MTP  = ~22.92 GiB (OOM by 443 MiB on 22.49 GiB L4)
     """
     gpu_key = "A100-80GB" if (cfg.gpu == "A100" and (cfg.high_mem or cfg.profile == "ultra-a100-80gb")) else cfg.gpu
     spec = GPU_SPECS.get(gpu_key, GPU_SPECS["L4"])
@@ -351,17 +352,21 @@ def estimate_vram_and_speed(cfg: EffectiveColabConfig) -> dict[str, Any]:
         weights_gb = float(q["weights_gb"])
         engram_gb = float(q["engram_gb"])
         kv_mult = {"q4_0": 0.55, "q8_0": 1.0, "f16": 1.85}.get(cfg.cache_kv, 1.0)
-        # Hybrid Gated DeltaNet + 10-layer QSA keeps KV cache compact (~0.65 GB per 64K at q8_0)
-        kv_gb = (cfg.ctx_size / 65536.0) * 0.65 * kv_mult
-        compute_buf_gb = 0.55 + (cfg.ubatch_size / 2048.0) * 0.25
-        est_vram = weights_gb + kv_gb + compute_buf_gb
+        # Empirically calibrated to 3 live NVIDIA L4 measurements:
+        #   64K p=1 ub=512 mtp=off -> 19.66 GiB | 64K p=2 ub=512 mtp=on -> 20.60 GiB
+        #   131K p=2 ub=1024 mtp=on -> ~22.9 GiB (OOM on 22.49 GiB L4)
+        kv_gb = (cfg.ctx_size / 65536.0) * 0.35 * kv_mult + max(0, cfg.parallel - 1) * 0.20
+        ub_scale = (cfg.ubatch_size / 512.0) ** 1.5
+        compute_buf_gb = 0.25 * ub_scale
+        mtp_buf_gb = (0.70 * ub_scale) if cfg.enable_mtp else 0.0
+        est_vram = weights_gb + kv_gb + compute_buf_gb + mtp_buf_gb
         if cfg.engram_in_vram:
             est_vram += engram_gb
 
     headroom = round(usable_vram - est_vram, 2)
-    if headroom < 0.3:
+    if headroom < 0.4:
         status = "OOM_RISK"
-    elif headroom < 1.5:
+    elif headroom < 1.2:
         status = "TIGHT"
     else:
         status = "SAFE"

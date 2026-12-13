@@ -309,6 +309,8 @@ else:
     backend_env["LD_LIBRARY_PATH"] = ":".join(LLAMA_LIB_DIRS + [backend_env.get("LD_LIBRARY_PATH", "")])
     spec_cfg = DEFAULTS.get("speculative") or {}
     effective_reasoning = "off" if REASONING_EFFORT == "off" else str(PROF["reasoning"])
+    has_cpu_override = bool(PROF.get("override_tensors"))
+    effective_load_mode = "none" if (str(PROF["lazy_mode"]) == "off" and has_cpu_override) else str(PROF["load_mode"])
     backend_cmd = [
         str(LLAMA_SERVER_BIN),
         "--model", str(MODEL_PRIMARY_PATH),
@@ -318,10 +320,10 @@ else:
         "--api-key", API_KEY,
         "--ctx-size", str(PROF["ctx_size"]),
         "--batch-size", str(PROF.get("batch_size", 2048)),
-        "--ubatch-size", str(PROF.get("ubatch_size", 1024)),
+        "--ubatch-size", str(PROF.get("ubatch_size", 512)),
         "--n-gpu-layers", str(PROF["n_gpu_layers"]),
         "--parallel", str(PROF["parallel"]),
-        "--load-mode", str(PROF["load_mode"]),
+        "--load-mode", effective_load_mode,
         "--lazy-mode", str(PROF["lazy_mode"]),
         "--flash-attn", str(PROF["flash_attn"]),
         "--cache-type-k", str(PROF["cache_type_k"]),
