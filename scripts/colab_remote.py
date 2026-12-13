@@ -617,7 +617,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_reset.add_argument("--profile", choices=("free-t4-16gb", "pro-l4-24gb", "pro-a100-40gb", "ultra-a100-80gb"), default="")
     cfg_sub.add_parser("apply", help="Push live-updatable settings (idle timeout, reasoning) to running Colab without restart")
 
-    sub.add_parser("status", help="Show active Colab sessions and worker health")
+    p_status = sub.add_parser("status", help="Show active Colab sessions and worker health")
+    p_status.add_argument("--session", "-s", default=argparse.SUPPRESS, help="Override Colab CLI session name")
+    p_status.add_argument("--env-file", default=argparse.SUPPRESS, help="Path to local .env file")
+    p_status.add_argument("--auth", choices=("oauth2", "adc"), default=argparse.SUPPRESS, help="google-colab-cli auth mode")
     p_logs = sub.add_parser("logs", help="Tail remote Colab inference/proxy/tunnel logs")
     p_logs.add_argument("-n", "--lines", type=int, default=40)
     p_reconnect = sub.add_parser(

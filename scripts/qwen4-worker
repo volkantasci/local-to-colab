@@ -148,7 +148,7 @@ cmd_status() {
   echo "  WORKSPACE_DIR=$(get_env_val WORKSPACE_DIR)"
   echo "  COLAB_PROFILE=$(get_env_val COLAB_PROFILE)"
   echo ""
-  exec "${PY}" "${ORCH_DIR}/scripts/colab_remote.py" status "$@"
+  exec "${PY}" "${ORCH_DIR}/scripts/colab_remote.py" --env-file "${ENV_FILE}" status "$@"
 }
 
 cmd_health() {

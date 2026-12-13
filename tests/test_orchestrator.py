@@ -1181,3 +1181,39 @@ async def test_colab_tui_idle_timeout_and_apply_live(
         assert pushed[-1] == (45, "high")
         banner = str(app.query_one("#status-banner", Static).render())
         assert "LIVE" in banner
+
+
+@pytest.mark.asyncio
+async def test_colab_tui_lifecycle_stop_and_reconnect_actions(tmp_path: Path) -> None:
+    pytest.importorskip("textual")
+    import colab_tui
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("COLAB_PROFILE=pro-l4-24gb\n", encoding="utf-8")
+
+    app_stop = colab_tui.Qwen4ConfigApp(env_path=env_file)
+    async with app_stop.run_test(size=(140, 48)) as pilot:
+        await pilot.press("ctrl+x")
+        await pilot.pause()
+    assert app_stop.return_value == "stop"
+
+    app_rec = colab_tui.Qwen4ConfigApp(env_path=env_file)
+    async with app_rec.run_test(size=(140, 48)) as pilot:
+        await pilot.press("ctrl+t")
+        await pilot.pause()
+    assert app_rec.return_value == "reconnect"
+
+
+def test_colab_notebook_embeds_idle_timeout_admin_config_and_unassign() -> None:
+    import json
+
+    nb_path = ROOT / "colab" / "qwen4_colab_server.ipynb"
+    assert nb_path.exists()
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    all_src = "\n".join("".join(cell.get("source", [])) for cell in nb.get("cells", []))
+
+    assert "IDLE_TIMEOUT_MINUTES" in all_src
+    assert "PROXY_IDLE_TIMEOUT_MINUTES" in all_src
+    assert "/admin/config" in all_src
+    assert "CLOUDFLARE_TUNNEL_TOKEN" in all_src
+    assert "runtime.unassign()" in all_src

@@ -61,7 +61,10 @@ This self-contained notebook deploys **quantized `Qwen/Qwen4-35B-A3B`** on Googl
 PROFILE = "pro-l4-24gb"  #@param ["pro-l4-24gb", "free-t4-16gb", "pro-a100-40gb", "ultra-a100-80gb"]
 REASONING_EFFORT = "low"  #@param ["low", "high", "xhigh", "off", "auto"]
 ENABLE_MTP_SPECULATIVE = True  #@param {type:"boolean"}
+IDLE_TIMEOUT_MINUTES = 0  #@param [0, 15, 30, 45, 60, 90, 120] {type:"raw"}
 CUSTOM_API_KEY = ""  #@param {type:"string"}
+CLOUDFLARE_TUNNEL_TOKEN = ""  #@param {type:"string"}
+CLOUDFLARE_TUNNEL_URL = ""  #@param {type:"string"}
 USE_GOOGLE_DRIVE_CACHE = False  #@param {type:"boolean"}
 USE_VLLM_FOR_A100_80GB = False  #@param {type:"boolean"}
 HF_TOKEN_OVERRIDE = ""  #@param {type:"string"}
@@ -103,9 +106,23 @@ if not HF_TOKEN:
     except Exception:
         HF_TOKEN = ""
 
+CF_TOKEN = CLOUDFLARE_TUNNEL_TOKEN.strip()
+CF_STATIC_URL = CLOUDFLARE_TUNNEL_URL.strip().rstrip("/")
+if not CF_TOKEN:
+    try:
+        from google.colab import userdata
+        CF_TOKEN = (userdata.get("CLOUDFLARE_TUNNEL_TOKEN") or "").strip()
+        CF_STATIC_URL = CF_STATIC_URL or (userdata.get("CLOUDFLARE_TUNNEL_URL") or "").strip().rstrip("/")
+    except Exception:
+        pass
+
+IDLE_TIMEOUT_MINUTES = max(0, int(IDLE_TIMEOUT_MINUTES or 0))
+
 print(f"Selected profile : {PROFILE}")
 print(f"Models directory : {MODELS_DIR}")
 print(f"API key ready    : {API_KEY[:10]}... (len={len(API_KEY)})")
+print(f"Idle auto-stop   : {f'{IDLE_TIMEOUT_MINUTES} min' if IDLE_TIMEOUT_MINUTES > 0 else 'disabled (0)'}")
+print(f"Cloudflare mode  : {'named (' + CF_STATIC_URL + ')' if (CF_TOKEN and CF_STATIC_URL) else 'quick (trycloudflare.com)'}")
 print(f"Use vLLM (80GB)  : {USE_VLLM_FOR_A100_80GB}")
 """,
             cell_view="both",
@@ -398,6 +415,7 @@ proxy_env.update({
     "PROXY_MTP_ENABLED": "1" if ENABLE_MTP_SPECULATIVE else "0",
     "PROXY_SLOT_CTX_SIZE": str(PROF["ctx_size"] if PROF.get("kv_unified", True) else max(4096, int(PROF["ctx_size"]) // max(1, int(PROF["parallel"])))),
     "PROXY_AUTO_PRUNE_OVERFLOW": "1",
+    "PROXY_IDLE_TIMEOUT_MINUTES": str(IDLE_TIMEOUT_MINUTES),
     "PROXY_HOST": PROXY_HOST,
     "PROXY_PORT": str(PROXY_PORT),
 })
@@ -435,30 +453,58 @@ except urllib.error.HTTPError as e:
     assert e.code == 401, f"Expected 401 without key, got {e.code}"
     print("Security self-check PASSED: unauthenticated /health rejected with HTTP 401.")
 
-# Start Cloudflare Quick Tunnel
+# Start Cloudflare Tunnel (Named Tunnel if configured, else Quick Tunnel with 429 retry backoff)
 cf_log_path = LOGS_DIR / "cloudflared.log"
-cf_proc = subprocess.Popen(
-    [str(CLOUDFLARED_BIN), "tunnel", "--no-autoupdate", "--url", f"http://{PROXY_HOST}:{PROXY_PORT}"],
-    stdout=cf_log_path.open("w", encoding="utf-8"),
-    stderr=subprocess.STDOUT,
-)
-
 PUBLIC_URL = None
-pattern = re.compile(r"https://[a-z0-9-]+\\.trycloudflare\\.com")
-for _ in range(60):
+cf_proc = None
+
+if CF_TOKEN and CF_STATIC_URL:
+    print(f"Starting named Cloudflare Tunnel -> {CF_STATIC_URL} ...")
+    cf_proc = subprocess.Popen(
+        [str(CLOUDFLARED_BIN), "tunnel", "--no-autoupdate", "run", "--token", CF_TOKEN],
+        stdout=cf_log_path.open("w", encoding="utf-8"),
+        stderr=subprocess.STDOUT,
+    )
+    time.sleep(4)
     if cf_proc.poll() is not None:
         print(cf_log_path.read_text(encoding="utf-8", errors="ignore")[-2000:])
-        raise RuntimeError(f"cloudflared exited early with code {cf_proc.returncode}")
-    txt = cf_log_path.read_text(encoding="utf-8", errors="ignore")
-    m = pattern.search(txt)
-    if m:
-        PUBLIC_URL = m.group(0)
-        break
-    time.sleep(1)
+        raise RuntimeError(f"Named cloudflared tunnel exited early with code {cf_proc.returncode}")
+    PUBLIC_URL = CF_STATIC_URL
+else:
+    pattern = re.compile(r"https://[a-z0-9-]+\\.trycloudflare\\.com")
+    max_attempts = 4
+    for attempt in range(1, max_attempts + 1):
+        subprocess.run(["pkill", "-f", "cloudflared"], stderr=subprocess.DEVNULL)
+        time.sleep(1)
+        cf_proc = subprocess.Popen(
+            [str(CLOUDFLARED_BIN), "tunnel", "--no-autoupdate", "--url", f"http://{PROXY_HOST}:{PROXY_PORT}"],
+            stdout=cf_log_path.open("w", encoding="utf-8"),
+            stderr=subprocess.STDOUT,
+        )
+        for _ in range(30):
+            if cf_proc.poll() is not None:
+                break
+            txt = cf_log_path.read_text(encoding="utf-8", errors="ignore")
+            m = pattern.search(txt)
+            if m:
+                PUBLIC_URL = m.group(0)
+                break
+            time.sleep(1)
+        if PUBLIC_URL:
+            break
+        tail = cf_log_path.read_text(encoding="utf-8", errors="ignore")[-600:]
+        print(f"cloudflared attempt {attempt}/{max_attempts} failed: {tail.strip()}")
+        if attempt < max_attempts:
+            backoff = attempt * 4
+            print(f"Retrying cloudflared quick tunnel in {backoff}s ...")
+            time.sleep(backoff)
 
 if not PUBLIC_URL:
     print(cf_log_path.read_text(encoding="utf-8", errors="ignore")[-2000:])
-    raise TimeoutError("Failed to extract Cloudflare tunnel URL.")
+    raise TimeoutError(
+        "Failed to extract Cloudflare tunnel URL after retries (trycloudflare.com 429 rate-limit). "
+        "Wait ~30s and retry, or set CLOUDFLARE_TUNNEL_TOKEN + CLOUDFLARE_TUNNEL_URL."
+    )
 
 print("\\n" + "=" * 78)
 print("COPY THESE LINES INTO YOUR LOCAL .env FILE")
@@ -467,6 +513,7 @@ print(f"COLAB_PROFILE={PROFILE}")
 print(f"COLAB_API_BASE_URL={PUBLIC_URL}")
 print(f"COLAB_API_KEY={API_KEY}")
 print(f"COLAB_SERVED_MODEL={SERVED_MODEL}")
+print(f"COLAB_IDLE_TIMEOUT_MINUTES={IDLE_TIMEOUT_MINUTES}")
 print("=" * 78)
 """
         ),
@@ -485,8 +532,22 @@ while True:
         print(backend_log_path.read_text(encoding="utf-8", errors="ignore")[-3000:])
         break
     if proxy_proc.poll() is not None:
-        print("ERROR: Proxy exited! Tail of proxy.log:")
-        print(proxy_log_path.read_text(encoding="utf-8", errors="ignore")[-2000:])
+        tail = proxy_log_path.read_text(encoding="utf-8", errors="ignore")[-2000:]
+        if "Idle auto-shutdown" in tail:
+            print("Idle auto-shutdown triggered — stopping backend, tunnel, and releasing Colab GPU runtime ...")
+            for p in (backend_proc, cf_proc):
+                try:
+                    p.terminate()
+                except Exception:
+                    pass
+            try:
+                from google.colab import runtime
+                runtime.unassign()
+            except Exception as exc:
+                print(f"Note: could not auto-unassign Colab runtime ({exc}); stop runtime manually if needed.")
+        else:
+            print("ERROR: Proxy exited! Tail of proxy.log:")
+            print(tail)
         break
     if cf_proc.poll() is not None:
         print("ERROR: cloudflared exited! Tail of cloudflared.log:")

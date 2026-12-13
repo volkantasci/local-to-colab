@@ -370,14 +370,14 @@ class Qwen4ConfigApp(App[str | None]):
         color: #ff7b72;
     }
 
-    #actions-dock {
+    #actions-dock, #lifecycle-dock {
         height: auto;
         width: 100%;
         align-horizontal: center;
         padding-bottom: 1;
     }
 
-    #actions-dock > Button {
+    #actions-dock > Button, #lifecycle-dock > Button {
         margin: 0 1;
         min-width: 16;
     }
@@ -386,8 +386,10 @@ class Qwen4ConfigApp(App[str | None]):
     BINDINGS = [
         Binding("ctrl+s", "save_config", "Save .env", show=True),
         Binding("ctrl+a", "apply_live", "Apply Live", show=True),
-        Binding("ctrl+u", "save_and_launch", "Save & Launch", show=True),
-        Binding("ctrl+f", "auto_fix", "Auto-Fix Safe", show=True),
+        Binding("ctrl+u", "save_and_launch", "Launch", show=True),
+        Binding("ctrl+t", "reconnect_tunnel", "Reconnect", show=True),
+        Binding("ctrl+x", "stop_all", "Stop All", show=True),
+        Binding("ctrl+f", "auto_fix", "Auto-Fix", show=True),
         Binding("ctrl+r", "reset_profile", "Reset", show=True),
         Binding("q", "quit_app", "Quit", show=True),
     ]
@@ -576,10 +578,14 @@ class Qwen4ConfigApp(App[str | None]):
             with Horizontal(id="actions-dock"):
                 yield Button("Save .env [Ctrl+S]", variant="primary", id="btn-save")
                 yield Button("⚡ Apply Live [Ctrl+A]", variant="primary", id="btn-apply-live")
-                yield Button("▶ Save & Launch [Ctrl+U]", variant="success", id="btn-launch")
                 yield Button("Auto-Fix [Ctrl+F]", variant="warning", id="btn-autofix")
                 yield Button("Reset [Ctrl+R]", variant="default", id="btn-reset")
-                yield Button("Quit [Q]", variant="error", id="btn-quit")
+
+            with Horizontal(id="lifecycle-dock"):
+                yield Button("▶ Save & Launch [Ctrl+U]", variant="success", id="btn-launch")
+                yield Button("↻ Reconnect Tunnel [Ctrl+T]", variant="default", id="btn-reconnect")
+                yield Button("■ Stop Colab & Worker [Ctrl+X]", variant="error", id="btn-stop")
+                yield Button("Quit [Q]", variant="default", id="btn-quit")
         yield Footer()
 
     def on_mount(self) -> None:
@@ -912,6 +918,12 @@ class Qwen4ConfigApp(App[str | None]):
         if self._save_to_env(require_safe=True, try_live=False):
             self.exit("launch")
 
+    def action_reconnect_tunnel(self) -> None:
+        self.exit("reconnect")
+
+    def action_stop_all(self) -> None:
+        self.exit("stop")
+
     def action_reset_profile(self) -> None:
         gpu_target = str(self.query_one("#sel-gpu-target", Select).value)
         _, _, profile = GPU_TARGET_META.get(gpu_target, ("L4", False, "pro-l4-24gb"))
@@ -933,6 +945,14 @@ class Qwen4ConfigApp(App[str | None]):
     @on(Button.Pressed, "#btn-launch")
     def _btn_launch(self) -> None:
         self.action_save_and_launch()
+
+    @on(Button.Pressed, "#btn-reconnect")
+    def _btn_reconnect(self) -> None:
+        self.action_reconnect_tunnel()
+
+    @on(Button.Pressed, "#btn-stop")
+    def _btn_stop(self) -> None:
+        self.action_stop_all()
 
     @on(Button.Pressed, "#btn-autofix")
     def _btn_autofix(self) -> None:
@@ -963,11 +983,28 @@ def main() -> int:
     app = Qwen4ConfigApp(env_path=args.env_file)
     result = app.run()
     if result == "launch":
-        print("\n[tui] Config saved & verified safe! Launching Colab Qwen 4 server ...\n")
+        print("\n[tui] Config saved & verified safe! Launching Colab Qwen 4 server & Podman worker ...\n")
         os.execv(
             sys.executable,
             [sys.executable, str(SCRIPT_DIR / "colab_remote.py"), "--env-file", str(args.env_file), "up"],
         )
+    if result == "reconnect":
+        print("\n[tui] Reconnecting Cloudflare tunnel (LLM backend untouched) ...\n")
+        os.execv(
+            sys.executable,
+            [sys.executable, str(SCRIPT_DIR / "colab_remote.py"), "--env-file", str(args.env_file), "reconnect"],
+        )
+    if result == "stop":
+        print("\n[tui] Stopping remote Colab GPU VM and local Podman worker ...\n")
+        rc1 = subprocess.run(
+            [sys.executable, str(SCRIPT_DIR / "colab_remote.py"), "--env-file", str(args.env_file), "down"],
+            check=False,
+        ).returncode
+        rc2 = subprocess.run(
+            [str(SCRIPT_DIR / "worker.sh"), "down"],
+            check=False,
+        ).returncode
+        return 0 if (rc1 == 0 or rc2 == 0) else 1
     return 0
 
 

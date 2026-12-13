@@ -160,8 +160,17 @@ cmd_health() {
       "${COLAB_API_BASE_URL%/}/health" 2>/dev/null || echo '000')"
     if [ "${http_code}" = "200" ]; then
       echo "PASS: Host -> Colab /health HTTP 200: $(cat "${body_file}")"
+    elif [ "${http_code}" = "530" ]; then
+      echo "FAIL: Host -> Colab /health HTTP 530 (Cloudflare Tunnel unreachable — Colab VM stopped or tunnel dropped; run 'qwen4-worker up' or 'qwen4-worker reconnect')"
+      rc=1
     else
-      echo "FAIL: Host -> Colab /health HTTP ${http_code}: $(cat "${body_file}" 2>/dev/null || true)"
+      local err_preview
+      err_preview="$(tr '\r\n' ' ' < "${body_file}" 2>/dev/null | head -c 200 || true)"
+      if [[ "${err_preview,,}" == *"<!doctype html"* ]] || [[ "${err_preview,,}" == *"<html"* ]]; then
+        echo "FAIL: Host -> Colab /health HTTP ${http_code} (HTML error response from tunnel/gateway)"
+      else
+        echo "FAIL: Host -> Colab /health HTTP ${http_code}: ${err_preview}"
+      fi
       rc=1
     fi
     rm -f "${body_file}"
