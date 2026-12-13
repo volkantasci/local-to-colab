@@ -402,6 +402,9 @@ class Qwen4ConfigApp(App[str | None]):
         self._last_gpu_target = _cfg_to_gpu_target(self.cfg)
         env_raw = colab_config.load_env_file(self.env_path)
         self._workspace_dir = env_raw.get("WORKSPACE_DIR", str(ROOT_DIR))
+        raw_guard = str(env_raw.get("COLAB_GUARD_ENABLED", "1")).strip().lower()
+        self._guard_enabled = raw_guard not in ("0", "false", "no", "off")
+        self._launch_guard = self._guard_enabled
         self._is_launch_safe = True
 
     def compose(self) -> ComposeResult:
@@ -512,6 +515,10 @@ class Qwen4ConfigApp(App[str | None]):
                     with Horizontal(classes="switch-row"):
                         yield Label("Use vLLM FP8 Engine (80GB GPU only)", id="lbl-vllm")
                         yield Switch(value=self.cfg.use_vllm, id="sw-vllm")
+
+                    with Horizontal(classes="switch-row"):
+                        yield Label("Host Guard: 10-min keepalive + real idle GPU stop", id="lbl-guard")
+                        yield Switch(value=self._guard_enabled, id="sw-guard")
 
                     with Horizontal(classes="two-col"):
                         with Vertical(classes="two-col-item"):
@@ -655,6 +662,17 @@ class Qwen4ConfigApp(App[str | None]):
         clean = re.sub(r"[^A-Za-z0-9_-]+", "-", raw).strip("-")
         return clean or "qwen4-worker"
 
+    def _guard_on(self) -> bool:
+        try:
+            return bool(self.query_one("#sw-guard", Switch).value)
+        except Exception:
+            return self._guard_enabled
+
+    def _env_updates(self, cfg: colab_config.EffectiveColabConfig) -> dict[str, str]:
+        updates = cfg.to_env_overrides()
+        updates["COLAB_GUARD_ENABLED"] = "1" if self._guard_on() else "0"
+        return updates
+
     def _sync_widget_constraints(self) -> None:
         """Disable physically impossible controls so users cannot break the configuration."""
         gpu_target = str(self.query_one("#sel-gpu-target", Select).value)
@@ -789,7 +807,10 @@ class Qwen4ConfigApp(App[str | None]):
             f"MTP: {mtp_badge}  ·  Reasoning: {self.cfg.reasoning_effort.upper()}  ·  Slots: {self.cfg.parallel}  ·  Auto-Stop: {idle_badge}"
         )
 
-        self.query_one("#cli-box", Static).update(f"$ {colab_config.build_cli_preview(self.cfg)}")
+        cli_preview = colab_config.build_cli_preview(self.cfg)
+        if self._guard_on():
+            cli_preview += " --guard"
+        self.query_one("#cli-box", Static).update(f"$ {cli_preview}")
 
         # Hard launch guard: disable Launch button if OOM or RAM hazard detected
         btn_launch = self.query_one("#btn-launch", Button)
@@ -869,13 +890,13 @@ class Qwen4ConfigApp(App[str | None]):
             # Auto-heal cleanly if user tries to save an unsafe combination!
             fixed, fixes = colab_config.auto_fix_config(self.cfg)
             self._apply_cfg_to_widgets(fixed)
-            colab_config.upsert_env_vars(self.env_path, fixed.to_env_overrides(), source="tui-auto-fix")
+            colab_config.upsert_env_vars(self.env_path, self._env_updates(fixed), source="tui-auto-fix")
             note = f"Auto-repaired unsafe combo & saved safe config ({'; '.join(fixes[:2])})"
             self._set_banner(f"✓ {note}", level="warn")
             self.notify(note, severity="warning", timeout=5)
             return True
 
-        colab_config.upsert_env_vars(self.env_path, self.cfg.to_env_overrides(), source="tui-save")
+        colab_config.upsert_env_vars(self.env_path, self._env_updates(self.cfg), source="tui-save")
         idle_label = f"{self.cfg.idle_timeout_minutes}m" if self.cfg.idle_timeout_minutes > 0 else "OFF"
         if try_live:
             live_res = colab_config.apply_live_config(self.env_path, self.cfg, timeout=2.0)
@@ -898,7 +919,7 @@ class Qwen4ConfigApp(App[str | None]):
 
     def action_apply_live(self) -> None:
         self._refresh_dashboard()
-        colab_config.upsert_env_vars(self.env_path, self.cfg.to_env_overrides(), source="tui-apply-live")
+        colab_config.upsert_env_vars(self.env_path, self._env_updates(self.cfg), source="tui-apply-live")
         live_res = colab_config.apply_live_config(self.env_path, self.cfg, timeout=5.0)
         idle_label = f"{self.cfg.idle_timeout_minutes}m" if self.cfg.idle_timeout_minutes > 0 else "OFF"
         if live_res.get("ok"):
@@ -916,6 +937,7 @@ class Qwen4ConfigApp(App[str | None]):
 
     def action_save_and_launch(self) -> None:
         if self._save_to_env(require_safe=True, try_live=False):
+            self._launch_guard = self._guard_on()
             self.exit("launch")
 
     def action_reconnect_tunnel(self) -> None:
@@ -984,10 +1006,16 @@ def main() -> int:
     result = app.run()
     if result == "launch":
         print("\n[tui] Config saved & verified safe! Launching Colab Qwen 4 server & Podman worker ...\n")
-        os.execv(
+        launch_cmd = [
             sys.executable,
-            [sys.executable, str(SCRIPT_DIR / "colab_remote.py"), "--env-file", str(args.env_file), "up"],
-        )
+            str(SCRIPT_DIR / "colab_remote.py"),
+            "--env-file",
+            str(args.env_file),
+            "up",
+        ]
+        if getattr(app, "_launch_guard", False):
+            launch_cmd.append("--guard")
+        os.execv(sys.executable, launch_cmd)
     if result == "reconnect":
         print("\n[tui] Reconnecting Cloudflare tunnel (LLM backend untouched) ...\n")
         os.execv(

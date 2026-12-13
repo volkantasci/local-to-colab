@@ -349,6 +349,7 @@ async def test_colab_tui_interactive_save_and_reset(tmp_path: Path) -> None:
         assert saved["COLAB_ENABLE_MTP"] == "0"
         assert saved["COLAB_API_KEY"] == "qwen4_tui_secret_key_987654"
         assert saved["WORKSPACE_DIR"] == "/tmp/demo"
+        assert saved["COLAB_GUARD_ENABLED"] == "1"
 
 
 @pytest.mark.asyncio
@@ -1863,3 +1864,39 @@ def test_health_retry_flushes_dns_cache_once(monkeypatch: pytest.MonkeyPatch) ->
     assert ok is True
     assert "HTTP 200" in output
     assert flush_calls == [["resolvectl", "flush-caches"]]
+
+
+@pytest.mark.asyncio
+async def test_colab_tui_guard_switch_persists_and_launches_with_guard(tmp_path: Path) -> None:
+    pytest.importorskip("textual")
+    import colab_config
+    import colab_tui
+    from textual.widgets import Switch
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "COLAB_PROFILE=pro-l4-24gb\n"
+        "COLAB_API_KEY=qwen4_tui_guard_secret_123456\n",
+        encoding="utf-8",
+    )
+
+    app = colab_tui.Qwen4ConfigApp(env_path=env_file)
+    async with app.run_test(size=(120, 44)) as pilot:
+        await pilot.pause()
+        guard = app.query_one("#sw-guard", Switch)
+        assert guard.value is True  # default when .env has no key
+
+        guard.value = False
+        await pilot.pause()
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        assert colab_config.load_env_file(env_file)["COLAB_GUARD_ENABLED"] == "0"
+
+        guard.value = True
+        await pilot.pause()
+        await pilot.press("ctrl+u")
+        await pilot.pause()
+
+    assert app.return_value == "launch"
+    assert app._launch_guard is True
+    assert colab_config.load_env_file(env_file)["COLAB_GUARD_ENABLED"] == "1"
