@@ -24,6 +24,7 @@ import secrets
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +37,44 @@ BOOTSTRAP_FILE = ROOT_DIR / "colab" / "remote_bootstrap.py"
 
 sys.path.insert(0, str(SCRIPT_DIR))
 import colab_config  # noqa: E402
+
+
+def _run_with_retry(
+    cmd: list[str],
+    *,
+    input_text: str | None = None,
+    attempts: int = 4,
+    backoff_seconds: float = 3.0,
+    label: str = "colab command",
+) -> subprocess.CompletedProcess[str]:
+    """Retry transient Colab WebSocket/connection drops right after VM provisioning."""
+    last_proc: subprocess.CompletedProcess[str] | None = None
+    for attempt in range(1, attempts + 1):
+        proc = subprocess.run(
+            cmd,
+            input=input_text,
+            text=True,
+            capture_output=True,
+        )
+        if proc.returncode == 0:
+            if proc.stdout:
+                sys.stdout.write(proc.stdout)
+            return proc
+        last_proc = proc
+        if attempt < attempts:
+            wait = backoff_seconds * attempt
+            print(
+                f"[colab-remote] {label} failed (attempt {attempt}/{attempts}, exit={proc.returncode}); "
+                f"retrying in {wait:.0f}s ...",
+                flush=True,
+            )
+            time.sleep(wait)
+    assert last_proc is not None
+    if last_proc.stdout:
+        sys.stdout.write(last_proc.stdout)
+    if last_proc.stderr:
+        sys.stderr.write(last_proc.stderr)
+    raise subprocess.CalledProcessError(last_proc.returncode, cmd, last_proc.stdout, last_proc.stderr)
 
 
 def find_colab_bin() -> str:
@@ -215,23 +254,24 @@ def cmd_up(args: argparse.Namespace) -> int:
                 f"Failed to provision Colab GPU session (exit={proc.returncode}). "
                 "If unauthenticated, run `colab sessions` once to complete Google OAuth login."
             )
+        # Allow freshly provisioned Jupyter kernel WebSocket (iopub) a moment to stabilize
+        time.sleep(3)
     else:
         print(f"[colab-remote] Reusing active Colab session '{session}' (GPU={active_gpu or eff.gpu}).")
 
     print("[colab-remote] Uploading profiles.yaml and auth_compat_proxy.py ...")
-    subprocess.run(
+    _run_with_retry(
         [colab_bin, f"--auth={args.auth}", "exec", "-s", session, "--timeout", "60"],
-        input="from pathlib import Path; Path('/content/qwen4_runtime').mkdir(parents=True, exist_ok=True)\n",
-        text=True,
-        check=True,
+        input_text="from pathlib import Path; Path('/content/qwen4_runtime').mkdir(parents=True, exist_ok=True)\n",
+        label="create /content/qwen4_runtime",
     )
-    subprocess.run(
+    _run_with_retry(
         [colab_bin, f"--auth={args.auth}", "upload", "-s", session, str(PROFILES_FILE), "/content/qwen4_runtime/profiles.yaml"],
-        check=True,
+        label="upload profiles.yaml",
     )
-    subprocess.run(
+    _run_with_retry(
         [colab_bin, f"--auth={args.auth}", "upload", "-s", session, str(PROXY_FILE), "/content/qwen4_runtime/auth_compat_proxy.py"],
-        check=True,
+        label="upload auth_compat_proxy.py",
     )
 
     remote_env = {
