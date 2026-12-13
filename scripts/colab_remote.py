@@ -312,20 +312,39 @@ def cmd_up(args: argparse.Namespace) -> int:
 
     print(f"[colab-remote] Bootstrapping Qwen 4 ({eff.profile} / {eff.quant}) on Colab session '{session}' ...")
     ready_payload: dict | None = None
-    with subprocess.Popen(
-        exec_cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-    ) as proc:
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            sys.stdout.write(line)
-            sys.stdout.flush()
-            if line.strip().startswith("QWEN4_READY_JSON="):
-                ready_payload = json.loads(line.strip().split("=", 1)[1])
-        rc = proc.wait()
+    max_boot_attempts = 3
+    for boot_attempt in range(1, max_boot_attempts + 1):
+        captured_tail: list[str] = []
+        with subprocess.Popen(
+            exec_cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        ) as proc:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                sys.stdout.write(line)
+                sys.stdout.flush()
+                captured_tail.append(line)
+                if len(captured_tail) > 40:
+                    captured_tail.pop(0)
+                if line.strip().startswith("QWEN4_READY_JSON="):
+                    ready_payload = json.loads(line.strip().split("=", 1)[1])
+            rc = proc.wait()
+        if rc == 0 and ready_payload:
+            break
+        tail_str = "".join(captured_tail)
+        is_conn_drop = "Connection was lost" in tail_str or "WebSocket" in tail_str
+        if is_conn_drop and boot_attempt < max_boot_attempts:
+            wait_s = boot_attempt * 5
+            print(
+                f"\n[colab-remote] Colab WebSocket dropped during bootstrap (attempt {boot_attempt}/{max_boot_attempts}); "
+                f"resuming in {wait_s}s (cached downloads will be reused) ...",
+                flush=True,
+            )
+            time.sleep(wait_s)
+            continue
         if rc != 0:
             raise SystemExit(f"Remote bootstrap failed with exit code {rc}")
 

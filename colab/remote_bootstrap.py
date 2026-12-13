@@ -105,6 +105,9 @@ def main() -> int:
     from huggingface_hub import snapshot_download
 
     os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+    if not hf_token:
+        # Prevent huggingface_hub from hanging 60s trying to query Colab UI's secret vault in headless exec
+        os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
     cfg = yaml.safe_load(PROFILES_PATH.read_text(encoding="utf-8"))
     defaults = cfg["defaults"]
     if profile_name not in cfg["profiles"]:
