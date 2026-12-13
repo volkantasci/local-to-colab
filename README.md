@@ -126,7 +126,9 @@ qwen4-worker dispatch \
 qwen4-worker dispatch --read-only --task-name "arch-review" --task "Review src/ for edge cases and risks. Do not modify any file."
 
 # Watch Qwen 4 live in another terminal (read-only):
-qwen4-worker watch --all
+qwen4-worker watch --all          # single newest/active run
+qwen4-worker watch --multi --all  # every concurrent parallel/batch agent, color-coded
+qwen4-worker watch --list         # list active runs only
 ```
 
 ---
@@ -146,7 +148,7 @@ qwen4-worker watch --all
 | `qwen4-worker dispatch [ARGS]` | Dispatch a strict-English work order (`--read-only`, `--auto-attach`, `--revision-of`) |
 | `qwen4-worker parallel --spec FILE [--worktrees]` | Run multiple independent work orders concurrently in isolated git worktrees |
 | `qwen4-worker merge [BRANCH] [--delete]` | Safely list or merge `qwen4/*` worktree branches with clean conflict abort |
-| `qwen4-worker watch [--all] [--run ID]` | Stream live worker tool calls and messages (read-only) |
+| `qwen4-worker watch [--all] [--run ID] [--multi\|--runs IDS] [--list] [--color]` | Colorful live transcript: single run, all concurrent parallel agents (`--multi`), or explicit runs (read-only) |
 | `qwen4-worker score <run_id>` / `index` | Validate rubric `score.json` → `evaluation.md` and rebuild `audit_logs/INDEX.md` |
 | `qwen4-worker prune [--keep 20] [--dry-run]` | Prune old audit run directories while preserving & rebuilding `INDEX.md` |
 | `qwen4-worker smoke-test` | Verify 401 auth rejection, SSE streaming, and Claude Code tool calling |

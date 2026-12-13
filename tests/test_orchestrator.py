@@ -1789,3 +1789,49 @@ def test_guard_daemon_command_omits_idle_timeout_unless_explicit(tmp_path: Path)
     )
     idx = explicit.index("--idle-timeout")
     assert explicit[idx + 1] == "45"
+
+
+def test_watch_multi_run_discovery_and_colored_agent_prefix(tmp_path: Path) -> None:
+    import os
+    import watch
+
+    audit_root = tmp_path / "audit_logs"
+    active = audit_root / "20261213T000000Z_task-alpha_aaaa"
+    active.mkdir(parents=True)
+    (active / "transcript.jsonl").write_text("{}\n", encoding="utf-8")
+
+    completed = audit_root / "20261213T000100Z_task-beta_bbbb"
+    completed.mkdir()
+    (completed / "transcript.jsonl").write_text("{}\n", encoding="utf-8")
+    (completed / "audit_report.json").write_text("{}", encoding="utf-8")
+
+    old = audit_root / "20261213T000200Z_task-gamma_cccc"
+    old.mkdir()
+    (old / "transcript.jsonl").write_text("{}\n", encoding="utf-8")
+    old_ts = 1_700_000_000
+    os.utime(old / "transcript.jsonl", (old_ts, old_ts))
+
+    runs = watch.discover_active_runs(audit_root, window_seconds=900)
+    assert [run_id for run_id, _path in runs] == [active.name]
+
+    event = (
+        '{"type":"assistant","message":{"content":[{"type":"tool_use",'
+        '"name":"Edit","input":{"file_path":"sandbox/a.py"}}]}}'
+    )
+    colored = watch.format_stream_event(event, run_id=active.name, color=True)
+    assert colored and "\x1b[" in colored[0]
+    assert "EDIT" in colored[0]
+    assert watch.run_short_label(active.name) == "task-alpha:aaaa"
+
+    plain = watch.format_stream_event(event, run_id=active.name, color=False)
+    assert plain and "\x1b[" not in plain[0]
+    assert plain[0].startswith("[task-alpha:aaaa]")
+
+
+def test_watch_color_mode_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
+    import watch
+
+    assert watch._resolve_color("always") is True
+    assert watch._resolve_color("never") is False
+    monkeypatch.setenv("NO_COLOR", "1")
+    assert watch._resolve_color("auto") is False

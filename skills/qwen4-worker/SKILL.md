@@ -62,7 +62,9 @@ qwen4-worker dispatch \
 qwen4-worker dispatch --read-only --task-name "audit-arch" --task "..."
 
 # Watch Qwen 4 live in another terminal (read-only; Ctrl+C stops watch only):
-qwen4-worker watch --all
+qwen4-worker watch --all          # single newest/active run
+qwen4-worker watch --multi --all  # every concurrent parallel/batch agent, color-coded
+qwen4-worker watch --list         # list active runs only
 ```
 
 - Use `--task-file path/to/work_order.en.md` for long structured work orders.

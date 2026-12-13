@@ -286,7 +286,8 @@ Commands (run from ANY project directory):
   status                  Show attached workspace, Podman worker, Colab sessions, guard, and last session event
   health                  Check Podman worker (tools, sandbox, Claude pre-flight) + Colab Qwen 4 /health
   logs [--container]      Tail remote Colab logs (or local Podman logs with --container)
-  watch [--all] [--run]   Watch Qwen 4 worker live transcript (read-only; Ctrl+C stops watch only)
+  watch [--all] [--run ID] [--multi|--runs ID1,ID2] [--list] [--color]
+                          Watch Qwen 4 live transcript(s), colorful per-agent output (read-only)
   score <run_id>          Validate score.json against measured checks & generate evaluation.md
   index                   Rebuild audit_logs/INDEX.md run history & token-offload summary
   prune [--audit-root DIR] [--keep N] [--dry-run]
