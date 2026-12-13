@@ -161,7 +161,7 @@ Google Colab may reclaim an idle CLI runtime after **~28 minutes** without runti
 - Run `qwen4-worker guard --daemon` (or `qwen4-worker up --guard`) for long sessions. It sends a tiny `colab exec` heartbeat every 10 minutes to keep the VM alive and executes a real host-side `colab stop` when the idle limit is reached.
 - `qwen4-worker down` stops the guard and releases the GPU. `qwen4-worker status` shows the guard state and the last `pruned` / `user_requested` reason.
 - Config mutations are traced in `logs/config_changes.jsonl` (secret values redacted); session lifecycle events go to `logs/colab_sessions.jsonl`.
-- If a freshly created quick-tunnel hostname returns `HTTP 000000`/`530` while the remote stack is healthy, flush the local DNS cache (`resolvectl flush-caches` on systemd-resolved) and rerun `qwen4-worker health`; `up` now retries briefly and prints this hint instead of raising a traceback.
+- If a freshly created quick-tunnel hostname returns `HTTP 000000`/`530` while the remote stack is healthy, `up`/`reconnect` retry health and perform one best-effort `resolvectl flush-caches` (systemd-resolved) automatically; disable with `QWEN4_DISABLE_DNS_FLUSH=1`. They print a clear hint instead of raising a traceback.
 
 ---
 

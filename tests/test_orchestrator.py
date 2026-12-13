@@ -1714,7 +1714,7 @@ def test_worker_health_retry_succeeds_after_transient_failures(
 
     monkeypatch.setattr(colab_remote.subprocess, "run", _fake_run)
     monkeypatch.setattr(colab_remote.time, "sleep", lambda _seconds: None)
-    ok, output = colab_remote.run_worker_health_with_retry(attempts=4, delay=0)
+    ok, output = colab_remote.run_worker_health_with_retry(attempts=4, delay=0, flush_dns=False)
     assert ok is True
     assert calls["n"] == 3
     assert "HTTP 200" in output
@@ -1735,7 +1735,7 @@ def test_worker_health_retry_returns_clear_failure_without_raising(
 
     monkeypatch.setattr(colab_remote.subprocess, "run", _fake_run)
     monkeypatch.setattr(colab_remote.time, "sleep", lambda _seconds: None)
-    ok, output = colab_remote.run_worker_health_with_retry(attempts=3, delay=0)
+    ok, output = colab_remote.run_worker_health_with_retry(attempts=3, delay=0, flush_dns=False)
     assert ok is False
     assert calls["n"] == 3
     assert "HTTP 000000" in output
@@ -1835,3 +1835,31 @@ def test_watch_color_mode_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
     assert watch._resolve_color("never") is False
     monkeypatch.setenv("NO_COLOR", "1")
     assert watch._resolve_color("auto") is False
+
+
+def test_health_retry_flushes_dns_cache_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    import types
+
+    import colab_remote
+
+    health_calls = {"n": 0}
+    flush_calls: list[list[str]] = []
+
+    def _fake_run(cmd, **_kw):
+        if cmd and cmd[0] == "resolvectl":
+            flush_calls.append(cmd)
+            return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+        health_calls["n"] += 1
+        if health_calls["n"] < 3:
+            return types.SimpleNamespace(returncode=1, stdout="FAIL: HTTP 000000\n", stderr="")
+        return types.SimpleNamespace(returncode=0, stdout="PASS: HTTP 200\n", stderr="")
+
+    monkeypatch.setattr(colab_remote.subprocess, "run", _fake_run)
+    monkeypatch.setattr(colab_remote.shutil, "which", lambda name: "/usr/bin/resolvectl" if name == "resolvectl" else None)
+    monkeypatch.setattr(colab_remote.time, "sleep", lambda _seconds: None)
+    monkeypatch.delenv("QWEN4_DISABLE_DNS_FLUSH", raising=False)
+
+    ok, output = colab_remote.run_worker_health_with_retry(attempts=4, delay=0)
+    assert ok is True
+    assert "HTTP 200" in output
+    assert flush_calls == [["resolvectl", "flush-caches"]]

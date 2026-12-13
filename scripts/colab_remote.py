@@ -298,20 +298,51 @@ def extract_cli_overrides(args: argparse.Namespace) -> dict[str, Any]:
     return ov
 
 
-def run_worker_health_with_retry(*, attempts: int = 6, delay: float = 10.0) -> tuple[bool, str]:
+def flush_local_dns_cache() -> bool:
+    """Best-effort systemd-resolved cache flush for freshly created quick-tunnel hostnames."""
+    if os.environ.get("QWEN4_DISABLE_DNS_FLUSH", "").strip() in ("1", "true", "yes"):
+        return False
+    if shutil.which("resolvectl") is None:
+        return False
+    try:
+        proc = subprocess.run(
+            ["resolvectl", "flush-caches"],
+            text=True,
+            capture_output=True,
+        )
+    except OSError:
+        return False
+    return proc.returncode == 0
+
+
+def run_worker_health_with_retry(
+    *,
+    attempts: int = 6,
+    delay: float = 10.0,
+    flush_dns: bool = True,
+) -> tuple[bool, str]:
     """Run `worker.sh health`, retrying briefly while a fresh quick-tunnel DNS record propagates.
 
-    Returns (ok, combined_output). Never raises on a failing health check; callers decide
-    whether to fail the command with a clear hint instead of a traceback.
+    A single best-effort `resolvectl flush-caches` is attempted after the first failure
+    (disable with QWEN4_DISABLE_DNS_FLUSH=1). Returns (ok, combined_output); never raises
+    on a failing health check so callers can print a clean hint instead of a traceback.
     """
     cmd = [str(ROOT_DIR / "scripts" / "worker.sh"), "health"]
     last_output = ""
+    dns_flushed = False
     for attempt in range(1, max(1, attempts) + 1):
         proc = subprocess.run(cmd, text=True, capture_output=True)
         last_output = (proc.stdout or "") + (proc.stderr or "")
         if proc.returncode == 0:
             return True, last_output
         if attempt < attempts:
+            if flush_dns and not dns_flushed:
+                dns_flushed = True
+                if flush_local_dns_cache():
+                    print(
+                        "[colab-remote] Flushed local DNS cache (systemd-resolved); retrying health ...",
+                        flush=True,
+                    )
             print(
                 f"[colab-remote] Health check not ready (attempt {attempt}/{attempts}); "
                 f"retrying in {delay:.0f}s ...",

@@ -114,7 +114,7 @@ qwen4-worker guard --status          # guard PID + last Colab session event/reas
 qwen4-worker up --guard              # optionally auto-start it after a successful boot
 ```
 
-If a new quick-tunnel hostname returns `HTTP 000000`/`530` while the remote stack is healthy, the local resolver may have cached NXDOMAIN. Run `resolvectl flush-caches` (systemd-resolved), then `qwen4-worker health`; `up`/`reconnect` now retry health and print this hint instead of raising a traceback.
+If a new quick-tunnel hostname returns `HTTP 000000`/`530` while the remote stack is healthy, the local resolver may have cached NXDOMAIN. `up`/`reconnect` retry health and do one best-effort `resolvectl flush-caches` automatically (disable with `QWEN4_DISABLE_DNS_FLUSH=1`); they print a clear hint instead of raising a traceback.
 
 Always remind the user (or run when instructed) to stop the remote Colab GPU VM once implementation sessions are finished:
 
