@@ -140,11 +140,18 @@ def main() -> int:
         f"parallel={prof['parallel']} lazy={prof['lazy_mode']} kv={prof['cache_type_k']}",
         flush=True,
     )
-    # Warn rather than hard-abort if user intentionally overrode GPU/quant on CLI
-    if vram_gb + 0.5 < float(prof["min_vram_gb"]) and not os.environ.get("COLAB_QUANT", "").strip():
+    # Fail fast BEFORE downloading multi-GB weights if the attached GPU physically lacks VRAM
+    quant_min_vram = {
+        "UD-IQ2_XXS": 13.0, "UD-IQ2_XS": 14.0, "UD-IQ2_S": 15.0,
+        "UD-IQ3_XXS": 18.0, "UD-IQ3_S": 19.0, "UD-Q3_K_XL": 20.0,
+        "UD-IQ4_XS": 21.0, "UD-Q4_K_M": 24.5, "UD-Q4_K_XL": 25.5,
+        "UD-Q6_K_XL": 30.5, "UD-Q8_K_XL": 42.0,
+    }
+    required_vram = 60.0 if use_vllm else quant_min_vram.get(str(prof["quant_dir"]), float(prof["min_vram_gb"]))
+    if vram_gb + 0.5 < required_vram:
         raise RuntimeError(
-            f"Profile '{profile_name}' requires >= {prof['min_vram_gb']} GB VRAM, "
-            f"but runtime has {vram_gb:.2f} GB ({gpu_name})."
+            f"GPU VRAM mismatch: '{prof['quant_dir']}' (profile '{profile_name}') needs >= {required_vram:.1f} GB VRAM, "
+            f"but runtime only has {vram_gb:.2f} GB ({gpu_name}). Run `qwen4-worker up --recreate` to allocate the right GPU."
         )
 
     # Download cloudflared

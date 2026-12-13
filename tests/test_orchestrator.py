@@ -335,5 +335,22 @@ async def test_colab_tui_interactive_save_and_reset(tmp_path: Path) -> None:
         assert saved["WORKSPACE_DIR"] == "/tmp/demo"
 
 
+def test_get_session_hardware_parses_gpu_and_shape(monkeypatch: pytest.MonkeyPatch) -> None:
+    import types
+    import colab_remote  # noqa: E402
+
+    fake_out = "[qwen4-worker] gpu-l4-s-abc | Hardware: L4 | Shape: Standard | Variant: GPU | Status: IDLE\n"
+    monkeypatch.setattr(
+        colab_remote,
+        "run_colab",
+        lambda *_a, **_kw: types.SimpleNamespace(returncode=0, stdout=fake_out, stderr=""),
+    )
+    exists, gpu, shape = colab_remote.get_session_hardware("colab", "qwen4-worker", "oauth2")
+    assert exists is True
+    assert gpu == "L4"
+    assert shape == "Standard"
+
+
+
 
 

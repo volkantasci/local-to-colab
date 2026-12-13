@@ -55,9 +55,22 @@ def run_colab(colab_bin: str, args: list[str], auth_mode: str, check: bool = Tru
     return subprocess.run(cmd, text=True, capture_output=True, check=check)
 
 
-def session_exists(colab_bin: str, session: str, auth_mode: str) -> bool:
+def get_session_hardware(colab_bin: str, session: str, auth_mode: str) -> tuple[bool, str, str]:
+    """Return (exists, gpu_name_upper, shape_name) parsed from `colab status -s <session>`."""
     proc = run_colab(colab_bin, ["status", "-s", session], auth_mode, check=False)
-    return proc.returncode == 0
+    if proc.returncode != 0:
+        return (False, "", "")
+    out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    hw_match = __import__("re").search(r"Hardware:\s*([A-Za-z0-9_-]+)", out)
+    shape_match = __import__("re").search(r"Shape:\s*([A-Za-z0-9_-]+)", out)
+    gpu = hw_match.group(1).upper() if hw_match else ""
+    shape = shape_match.group(1) if shape_match else ""
+    return (True, gpu, shape)
+
+
+def session_exists(colab_bin: str, session: str, auth_mode: str) -> bool:
+    exists, _, _ = get_session_hardware(colab_bin, session, auth_mode)
+    return exists
 
 
 def print_config_table(eff: colab_config.EffectiveColabConfig) -> None:
@@ -168,11 +181,28 @@ def cmd_up(args: argparse.Namespace) -> int:
         print("[colab-remote] Generated new 256-bit COLAB_API_KEY and saved to .env.")
 
     session = eff.session
-    if args.recreate and session_exists(colab_bin, session, args.auth):
-        print(f"[colab-remote] Recreating session '{session}' (stopping existing VM)...")
-        run_colab(colab_bin, ["stop", "-s", session], args.auth, check=False)
+    exists, active_gpu, active_shape = get_session_hardware(colab_bin, session, args.auth)
+    needs_switch = False
+    if exists:
+        if active_gpu and active_gpu != eff.gpu.upper():
+            print(
+                f"[colab-remote] Active session '{session}' has GPU={active_gpu}, "
+                f"but requested GPU={eff.gpu}. Switching Colab VM automatically ..."
+            )
+            needs_switch = True
+        elif eff.high_mem and active_shape and "high" not in active_shape.lower() and eff.gpu in ("A100", "T4"):
+            print(
+                f"[colab-remote] Active session '{session}' has Shape={active_shape}, "
+                f"but high_mem=True was requested. Recreating Colab VM ..."
+            )
+            needs_switch = True
 
-    if not session_exists(colab_bin, session, args.auth):
+    if exists and (args.recreate or needs_switch):
+        print(f"[colab-remote] Stopping existing session '{session}' before provisioning {eff.gpu} ...")
+        run_colab(colab_bin, ["stop", "-s", session], args.auth, check=False)
+        exists = False
+
+    if not exists:
         new_args = ["new", "-s", session, "--gpu", eff.gpu]
         if eff.high_mem:
             new_args.append("--high-mem")
@@ -184,7 +214,7 @@ def cmd_up(args: argparse.Namespace) -> int:
                 "If unauthenticated, run `colab sessions` once to complete Google OAuth login."
             )
     else:
-        print(f"[colab-remote] Reusing active Colab session '{session}'.")
+        print(f"[colab-remote] Reusing active Colab session '{session}' (GPU={active_gpu or eff.gpu}).")
 
     print("[colab-remote] Uploading profiles.yaml and auth_compat_proxy.py ...")
     subprocess.run(
