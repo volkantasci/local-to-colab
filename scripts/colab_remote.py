@@ -990,6 +990,23 @@ def print_guard_status(session: str) -> None:
         print(f"Last termination: {last.get('timestamp', '?')} reason={reason} ({meaning})")
 
 
+def resolve_guard_idle_timeout(
+    env: dict[str, str],
+    default_minutes: int,
+    explicit_minutes: int | None = None,
+) -> int:
+    """Resolve the guard's live idle limit (CLI override > .env > startup default)."""
+    if explicit_minutes is not None:
+        return max(0, int(explicit_minutes))
+    raw = env.get("COLAB_IDLE_TIMEOUT_MINUTES")
+    if raw is None or not str(raw).strip():
+        return max(0, int(default_minutes))
+    try:
+        return max(0, int(float(str(raw).strip())))
+    except (TypeError, ValueError):
+        return max(0, int(default_minutes))
+
+
 def cmd_guard(args: argparse.Namespace) -> int:
     env_file = Path(args.env_file)
     eff = colab_config.resolve_config(
@@ -1066,9 +1083,17 @@ def cmd_guard(args: argparse.Namespace) -> int:
     exit_code = 0
     try:
         while not stop_requested["flag"]:
-            # Re-read .env every cycle so a reconnect/live config change is picked up
-            # without restarting the guard (notably COLAB_API_BASE_URL after a new tunnel).
+            # Re-read .env every cycle so reconnect/live config changes are picked up
+            # without restarting the guard (new tunnel URL, and TUI idle-timeout edits).
             cycle_env = colab_config.load_env_file(env_file)
+            cycle_idle = resolve_guard_idle_timeout(
+                cycle_env,
+                idle_timeout,
+                explicit_minutes=args.idle_timeout,
+            )
+            if cycle_idle != idle_timeout:
+                append_guard_log(f"idle timeout live-updated: {idle_timeout}m -> {cycle_idle}m")
+                idle_timeout = cycle_idle
             record = guard_cycle(
                 session,
                 args.auth,

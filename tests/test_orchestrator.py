@@ -1745,3 +1745,19 @@ def test_worker_health_retry_returns_clear_failure_without_raising(
     assert "resolvectl flush-caches" in err
     assert "qwen4-worker reconnect" in err
     assert "remains alive" in err
+
+
+def test_guard_idle_timeout_reloads_from_env_with_cli_override() -> None:
+    import colab_remote
+
+    assert colab_remote.resolve_guard_idle_timeout({"COLAB_IDLE_TIMEOUT_MINUTES": "60"}, 30) == 60
+    assert colab_remote.resolve_guard_idle_timeout({"COLAB_IDLE_TIMEOUT_MINUTES": "0"}, 30) == 0
+    assert colab_remote.resolve_guard_idle_timeout({}, 30) == 30
+    assert colab_remote.resolve_guard_idle_timeout({"COLAB_IDLE_TIMEOUT_MINUTES": "bad"}, 30) == 30
+    # Explicit CLI --idle-timeout always wins over later .env edits.
+    assert (
+        colab_remote.resolve_guard_idle_timeout(
+            {"COLAB_IDLE_TIMEOUT_MINUTES": "60"}, 30, explicit_minutes=45
+        )
+        == 45
+    )
