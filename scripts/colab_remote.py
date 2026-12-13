@@ -527,6 +527,7 @@ def cmd_up(args: argparse.Namespace) -> int:
             interval=int(env.get("COLAB_GUARD_INTERVAL_SECONDS", "600") or 600),
             idle_timeout=eff.idle_timeout_minutes,
             max_hours=float(env.get("COLAB_GUARD_MAX_HOURS", "12") or 12),
+            idle_timeout_explicit=False,
         )
     health_ok, health_output = run_worker_health_with_retry()
     if not health_ok:
@@ -920,7 +921,7 @@ def guard_cycle(
     return record
 
 
-def start_guard_daemon(
+def build_guard_daemon_command(
     env_file: Path,
     session: str,
     auth: str,
@@ -928,12 +929,13 @@ def start_guard_daemon(
     interval: int,
     idle_timeout: int,
     max_hours: float,
-) -> int:
-    existing = read_guard_pid()
-    if existing is not None:
-        print(f"[colab-remote] Guard daemon already running (pid={existing}).")
-        return 0
-    _ensure_logs_dir()
+    idle_timeout_explicit: bool = False,
+) -> list[str]:
+    """Build the background guard command.
+
+    When the user did not pass an explicit `--idle-timeout`, the child must NOT receive
+    one, so it keeps re-reading COLAB_IDLE_TIMEOUT_MINUTES from .env every cycle.
+    """
     cmd = [
         sys.executable,
         str(Path(__file__).resolve()),
@@ -947,11 +949,38 @@ def start_guard_daemon(
         "--foreground",
         "--interval",
         str(interval),
-        "--idle-timeout",
-        str(idle_timeout),
         "--max-hours",
         str(max_hours),
     ]
+    if idle_timeout_explicit:
+        cmd.extend(["--idle-timeout", str(idle_timeout)])
+    return cmd
+
+
+def start_guard_daemon(
+    env_file: Path,
+    session: str,
+    auth: str,
+    *,
+    interval: int,
+    idle_timeout: int,
+    max_hours: float,
+    idle_timeout_explicit: bool = False,
+) -> int:
+    existing = read_guard_pid()
+    if existing is not None:
+        print(f"[colab-remote] Guard daemon already running (pid={existing}).")
+        return 0
+    _ensure_logs_dir()
+    cmd = build_guard_daemon_command(
+        env_file,
+        session,
+        auth,
+        interval=interval,
+        idle_timeout=idle_timeout,
+        max_hours=max_hours,
+        idle_timeout_explicit=idle_timeout_explicit,
+    )
     with GUARD_LOG.open("a", encoding="utf-8") as log_fh:
         proc = subprocess.Popen(
             cmd,
@@ -1038,6 +1067,7 @@ def cmd_guard(args: argparse.Namespace) -> int:
             interval=interval,
             idle_timeout=idle_timeout,
             max_hours=max_hours,
+            idle_timeout_explicit=args.idle_timeout is not None,
         )
 
     started_at = time.monotonic()

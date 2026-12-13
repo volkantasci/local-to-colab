@@ -1761,3 +1761,31 @@ def test_guard_idle_timeout_reloads_from_env_with_cli_override() -> None:
         )
         == 45
     )
+
+
+def test_guard_daemon_command_omits_idle_timeout_unless_explicit(tmp_path: Path) -> None:
+    import colab_remote
+
+    implicit = colab_remote.build_guard_daemon_command(
+        tmp_path / ".env",
+        "qwen4-worker",
+        "oauth2",
+        interval=600,
+        idle_timeout=30,
+        max_hours=12,
+        idle_timeout_explicit=False,
+    )
+    assert "--idle-timeout" not in implicit
+    assert "--interval" in implicit and "600" in implicit
+
+    explicit = colab_remote.build_guard_daemon_command(
+        tmp_path / ".env",
+        "qwen4-worker",
+        "oauth2",
+        interval=600,
+        idle_timeout=45,
+        max_hours=12,
+        idle_timeout_explicit=True,
+    )
+    idx = explicit.index("--idle-timeout")
+    assert explicit[idx + 1] == "45"
