@@ -33,7 +33,7 @@ Google Colab GPU Inference Stack (`Qwen/Qwen4-35B-A3B`)
    │    • Native Anthropic `/v1/messages` + zero-buffering SSE streaming
    │    • Context-overflow self-healing auto-prune
    │    • Live zero-downtime hot-reload (`GET/POST /admin/config`)
-   │    • Opt-in idle auto-shutdown watchdog (`COLAB_IDLE_TIMEOUT_MINUTES`)
+   │    • Idle telemetry (`/health` `idle_seconds`) consumed by the host-side guard
    │  Upstream: `llama-server` (CUDA 12.8 + MTP) or `vLLM` (FP8 on 80GB)
    ▼
 Automated Audit Bundle (`audit_logs/<run_id>/` + `audit_logs/INDEX.md`)
@@ -58,7 +58,7 @@ Automated Audit Bundle (`audit_logs/<run_id>/` + `audit_logs/INDEX.md`)
 
 - **Interactive Terminal UI (`qwen4-worker tui`):** Real-time VRAM & speed estimator, OOM/RAM launch guard, 1-click Auto-Fix (`Ctrl+F`), live hot-reload (`Ctrl+A`), and full lifecycle controls — Launch (`Ctrl+U`), Reconnect Tunnel (`Ctrl+T`), and Stop Colab & Worker (`Ctrl+X`).
 - **Zero-Downtime Live Hot-Reload:** Update `idle_timeout_minutes` or `reasoning_effort` while Qwen 4 is already running via TUI (`Ctrl+A` / `Ctrl+S`) or CLI (`qwen4-worker config set idle=45 reasoning=high` / `qwen4-worker config apply`) without restarting the LLM or losing VRAM state.
-- **Cost & Session Safety:** Opt-in idle auto-shutdown (`COLAB_IDLE_TIMEOUT_MINUTES`), automatic `google.colab.runtime.unassign()` in the Colab notebook, and lightweight tunnel recovery (`qwen4-worker reconnect`) if a quick tunnel drops.
+- **Cost & Session Safety:** Host-side `qwen4-worker guard` sends a 10-minute Colab kernel heartbeat (prevents the platform's ~28-min idle reclaim) and runs a real `colab stop` when `COLAB_IDLE_TIMEOUT_MINUTES` is reached. Also includes automatic `google.colab.runtime.unassign()` in the Colab notebook, `qwen4-worker down`, and lightweight tunnel recovery (`qwen4-worker reconnect`).
 - **Deterministic Audit Gate:** Enforces the Strict English Rule, tracks live NDJSON transcripts (`qwen4-worker watch --all`) with a stall guard, supports strict `--read-only` review runs, parses test totals across `pytest`, `node:test`, `cargo test`, `jest`, `vitest`, and `go test`, prevents test-suite shrinking, persists full untruncated `final_response.md`, and scores runs via `docs/RUBRIC.md` (`qwen4-worker score <run_id>`).
 - **Parallel Multi-Worker Execution:** Fan out independent tasks into isolated git worktrees (`qwen4-worker parallel --spec ... --worktrees`) and merge verified branches cleanly (`qwen4-worker merge <branch> --delete`).
 
@@ -95,7 +95,7 @@ make install-global
 ```bash
 qwen4-worker tui
 # Press Ctrl+U (Save & Launch) — or from CLI directly:
-qwen4-worker up --profile pro-l4-24gb --idle-timeout 45
+qwen4-worker up --profile pro-l4-24gb --idle-timeout 25 --guard
 ```
 
 **Option B — Manual Google Colab Notebook:**
@@ -140,8 +140,9 @@ qwen4-worker watch --all
 | `qwen4-worker attach [DIR]` | Mount any host project directory at `/workspace` (~1s, keeps Colab running) |
 | `qwen4-worker config [show\|set\|reset\|apply]` | Inspect, update, reset, or hot-reload live settings without restarting Colab |
 | `qwen4-worker reconnect [--dry-run]` | Refresh a dropped Cloudflare tunnel without restarting the LLM backend |
-| `qwen4-worker down` | Stop and release the remote Colab GPU VM (stops compute billing) |
-| `qwen4-worker status` / `health` | Inspect attached workspace, Colab sessions, Podman worker, and `/health` |
+| `qwen4-worker guard [--daemon\|--stop\|--status\|--once]` | Host-side keepalive + real idle GPU stop (10-min Colab kernel heartbeat; `COLAB_IDLE_TIMEOUT_MINUTES`) |
+| `qwen4-worker down` | Stop the guard daemon and release the remote Colab GPU VM (stops compute billing) |
+| `qwen4-worker status` / `health` | Inspect attached workspace, Colab sessions, guard state, last termination reason, Podman worker, and `/health` |
 | `qwen4-worker dispatch [ARGS]` | Dispatch a strict-English work order (`--read-only`, `--auto-attach`, `--revision-of`) |
 | `qwen4-worker parallel --spec FILE [--worktrees]` | Run multiple independent work orders concurrently in isolated git worktrees |
 | `qwen4-worker merge [BRANCH] [--delete]` | Safely list or merge `qwen4/*` worktree branches with clean conflict abort |
@@ -149,6 +150,15 @@ qwen4-worker watch --all
 | `qwen4-worker score <run_id>` / `index` | Validate rubric `score.json` → `evaluation.md` and rebuild `audit_logs/INDEX.md` |
 | `qwen4-worker prune [--keep 20] [--dry-run]` | Prune old audit run directories while preserving & rebuilding `INDEX.md` |
 | `qwen4-worker smoke-test` | Verify 401 auth rejection, SSE streaming, and Claude Code tool calling |
+
+### Colab session lifetime & keepalive
+
+Google Colab may reclaim an idle CLI runtime after **~28 minutes** without runtime activity (observed consistently; the exact platform policy is undocumented). The CLI history records this as `session_terminated` with `reason="pruned"`; an explicit `colab stop` is recorded as `reason="user_requested"`.
+
+- The in-VM proxy watchdog (`COLAB_IDLE_TIMEOUT_MINUTES`) only terminates the proxy process; it **cannot** release the Colab VM.
+- Run `qwen4-worker guard --daemon` (or `qwen4-worker up --guard`) for long sessions. It sends a tiny `colab exec` heartbeat every 10 minutes to keep the VM alive and executes a real host-side `colab stop` when the idle limit is reached.
+- `qwen4-worker down` stops the guard and releases the GPU. `qwen4-worker status` shows the guard state and the last `pruned` / `user_requested` reason.
+- Config mutations are traced in `logs/config_changes.jsonl` (secret values redacted); session lifecycle events go to `logs/colab_sessions.jsonl`.
 
 ---
 

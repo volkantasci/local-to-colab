@@ -13,6 +13,7 @@ colab/runtime_secrets*
 # Audit logs & dispatcher artifacts (generated at runtime)
 audit_logs/
 !audit_logs/.gitkeep
+logs/
 
 # Sandbox temporary artifacts (keep directory)
 sandbox/**

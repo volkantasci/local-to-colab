@@ -1457,3 +1457,241 @@ def test_colab_provision_retries_transient_503_and_stops_on_exhaustion_or_auth(
             retries=5, wait_seconds=20.0, sleep_fn=sleeps.append,
         )
     assert sleeps == []
+
+
+def test_colab_down_is_idempotent_when_session_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import types
+
+    import colab_remote
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("COLAB_PROFILE=pro-a100-40gb\n", encoding="utf-8")
+    monkeypatch.setattr(
+        colab_remote.colab_config,
+        "resolve_config",
+        lambda **_kw: types.SimpleNamespace(session="qwen4-worker", idle_timeout_minutes=0),
+    )
+    monkeypatch.setattr(colab_remote, "find_colab_bin", lambda: "colab")
+    monkeypatch.setattr(colab_remote, "stop_guard_daemon", lambda **_kw: False)
+    monkeypatch.setattr(colab_remote, "append_session_event", lambda _event: None)
+
+    def _fake_run(cmd, **_kw):
+        assert "stop" in cmd
+        return types.SimpleNamespace(
+            returncode=1,
+            stdout="",
+            stderr="[colab] Session 'qwen4-worker' not found.\n",
+        )
+
+    monkeypatch.setattr(colab_remote.subprocess, "run", _fake_run)
+    args = colab_remote.build_parser().parse_args(["--env-file", str(env_file), "down"])
+    rc = colab_remote.cmd_down(args)
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "No active Colab session 'qwen4-worker'; nothing to stop" in out
+
+
+def test_colab_down_reports_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import types
+
+    import colab_remote
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("COLAB_PROFILE=pro-a100-40gb\n", encoding="utf-8")
+    monkeypatch.setattr(
+        colab_remote.colab_config,
+        "resolve_config",
+        lambda **_kw: types.SimpleNamespace(session="qwen4-worker", idle_timeout_minutes=0),
+    )
+    monkeypatch.setattr(colab_remote, "find_colab_bin", lambda: "colab")
+    monkeypatch.setattr(colab_remote, "stop_guard_daemon", lambda **_kw: False)
+    monkeypatch.setattr(colab_remote, "append_session_event", lambda _event: None)
+    monkeypatch.setattr(
+        colab_remote.subprocess,
+        "run",
+        lambda *_a, **_kw: types.SimpleNamespace(returncode=0, stdout="[colab] Session terminated.\n", stderr=""),
+    )
+    args = colab_remote.build_parser().parse_args(["--env-file", str(env_file), "down"])
+    assert colab_remote.cmd_down(args) == 0
+    out = capsys.readouterr().out
+    assert "stopped; GPU released" in out
+
+
+def test_session_history_parser_reads_prune_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import colab_remote
+
+    monkeypatch.setenv("QWEN4_COLAB_HISTORY_DIR", str(tmp_path))
+    (tmp_path / "qwen4-worker.jsonl").write_text(
+        '{"timestamp":"2026-12-13T02:13:40Z","event_type":"session_created"}\n'
+        '{"timestamp":"2026-12-13T03:04:54Z","event_type":"session_terminated","reason":"pruned"}\n',
+        encoding="utf-8",
+    )
+    events = colab_remote.read_session_history("qwen4-worker")
+    assert [e["event_type"] for e in events] == ["session_created", "session_terminated"]
+    assert events[-1]["reason"] == "pruned"
+    assert "reason=pruned" in colab_remote.format_history_event(events[-1])
+
+
+def test_guard_heartbeat_uses_colab_exec_and_reuses_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+
+    import colab_remote
+
+    captured: dict[str, object] = {}
+
+    def _fake_run(cmd, **kw):
+        captured["cmd"] = cmd
+        captured["input"] = kw.get("input")
+        return types.SimpleNamespace(returncode=0, stdout="qwen4 guard heartbeat\n", stderr="")
+
+    monkeypatch.setattr(colab_remote.subprocess, "run", _fake_run)
+    result = colab_remote.run_guard_heartbeat("colab", "oauth2", "qwen4-worker")
+    assert result["ok"] is True
+    assert captured["cmd"][:3] == ["colab", "--auth=oauth2", "exec"]
+    assert "-s" in captured["cmd"] and "qwen4-worker" in captured["cmd"]
+    assert "qwen4 guard heartbeat" in str(captured["input"])
+
+
+def test_guard_cycle_stops_gpu_before_heartbeat_when_idle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    import colab_remote
+
+    stopped: list[str] = []
+    monkeypatch.setattr(
+        colab_remote,
+        "_fetch_remote_health",
+        lambda _env: {"ok": True, "idle_seconds": 1800.0, "data": {}},
+    )
+    monkeypatch.setattr(
+        colab_remote,
+        "stop_colab_session",
+        lambda *_a, **_kw: stopped.append("stop") or {"ok": True, "rc": 0, "output": "terminated", "not_found": False},
+    )
+    monkeypatch.setattr(colab_remote, "append_session_event", lambda _event: None)
+    monkeypatch.setattr(colab_remote, "append_guard_log", lambda _message: None)
+    monkeypatch.setattr(
+        colab_remote,
+        "run_guard_heartbeat",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("heartbeat must not run after idle stop")),
+    )
+    record = colab_remote.guard_cycle(
+        "qwen4-worker",
+        "oauth2",
+        colab_bin="colab",
+        env={"COLAB_API_BASE_URL": "https://example.trycloudflare.com", "COLAB_API_KEY": "x" * 24},
+        idle_timeout_minutes=25,
+        max_hours=12,
+        started_at=time.monotonic(),
+    )
+    assert record["action"] == "idle_stop"
+    assert stopped == ["stop"]
+
+
+def test_guard_cycle_sends_heartbeat_when_not_idle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    import colab_remote
+
+    monkeypatch.setattr(
+        colab_remote,
+        "_fetch_remote_health",
+        lambda _env: {"ok": True, "idle_seconds": 60.0, "data": {}},
+    )
+    monkeypatch.setattr(
+        colab_remote,
+        "run_guard_heartbeat",
+        lambda *_a, **_kw: {"ok": True, "rc": 0, "output": "heartbeat", "session_gone": False},
+    )
+    monkeypatch.setattr(colab_remote, "append_session_event", lambda _event: None)
+    monkeypatch.setattr(colab_remote, "append_guard_log", lambda _message: None)
+    record = colab_remote.guard_cycle(
+        "qwen4-worker",
+        "oauth2",
+        colab_bin="colab",
+        env={"COLAB_API_BASE_URL": "https://example.trycloudflare.com", "COLAB_API_KEY": "x" * 24},
+        idle_timeout_minutes=25,
+        max_hours=12,
+        started_at=time.monotonic(),
+    )
+    assert record["action"] == "heartbeat_ok"
+
+
+def test_guard_cli_parser_accepts_daemon_and_status(tmp_path: Path) -> None:
+    import colab_remote
+
+    parser = colab_remote.build_parser()
+    daemon = parser.parse_args(
+        [
+            "--env-file",
+            str(tmp_path / ".env"),
+            "guard",
+            "--daemon",
+            "--interval",
+            "60",
+            "--idle-timeout",
+            "20",
+            "--max-hours",
+            "2",
+        ]
+    )
+    assert daemon.command == "guard" and daemon.daemon is True
+    assert daemon.interval == 60 and daemon.idle_timeout == 20 and daemon.max_hours == 2
+
+    status = parser.parse_args(["--env-file", str(tmp_path / ".env"), "guard", "--status"])
+    assert status.command == "guard" and status.status is True
+
+
+def test_env_writes_are_logged_with_source_and_secrets_redacted(tmp_path: Path) -> None:
+    import json
+
+    import colab_config
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "COLAB_IDLE_TIMEOUT_MINUTES=45\n"
+        "COLAB_API_KEY=qwen4_old_secret_0123456789\n",
+        encoding="utf-8",
+    )
+    colab_config.upsert_env_vars(
+        env_file,
+        {"COLAB_IDLE_TIMEOUT_MINUTES": "0", "COLAB_API_KEY": "qwen4_new_secret_0123456789"},
+        source="config-set",
+    )
+    log_path = tmp_path / "logs" / "config_changes.jsonl"
+    assert log_path.exists()
+    record = json.loads(log_path.read_text(encoding="utf-8").splitlines()[-1])
+    assert record["source"] == "config-set"
+    assert record["changes"]["COLAB_IDLE_TIMEOUT_MINUTES"] == {"old": "45", "new": "0"}
+    assert record["changes"]["COLAB_API_KEY"] == {"old": "<redacted>", "new": "<redacted>"}
+    assert "qwen4_old_secret" not in log_path.read_text(encoding="utf-8")
+    assert "qwen4_new_secret" not in log_path.read_text(encoding="utf-8")
+
+
+def test_session_history_never_exposes_execution_code_or_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import colab_remote
+
+    monkeypatch.setenv("QWEN4_COLAB_HISTORY_DIR", str(tmp_path))
+    (tmp_path / "qwen4-worker.jsonl").write_text(
+        '{"timestamp":"2026-12-13T02:21:28Z","event_type":"execution",'
+        '"code":"import os\\nos.environ[\'COLAB_API_KEY\'] = \'qwen4_super_secret_key\'"}\n',
+        encoding="utf-8",
+    )
+    events = colab_remote.read_session_history("qwen4-worker")
+    assert events[0]["event_type"] == "execution"
+    assert "qwen4_super_secret_key" not in str(events)
+    assert "code" not in events[0]

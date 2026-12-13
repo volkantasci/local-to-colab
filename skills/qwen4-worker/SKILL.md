@@ -5,7 +5,7 @@ description: >-
   project directory to the persistent rootless Podman Claude Code CLI worker(s) backed by
   quantized Qwen 4 on Google Colab using the `qwen4-worker` CLI. Use whenever the user asks
   to use the Qwen 4 worker, offload implementation to Colab/Podman sub-agent(s), run parallel
-  Qwen 4 coding workers, or manage the Colab Qwen 4 GPU server (`up`, `down`, `attach`, `health`).
+  Qwen 4 coding workers, or manage the Colab Qwen 4 GPU server (`up`, `down`, `guard`, `attach`, `health`).
 ---
 
 # Skill: Qwen 4 Supervisor-Worker Orchestrator (`qwen4-worker`)
@@ -102,8 +102,18 @@ After auditing and merging worktree branches, clean up with `qwen4-worker clean-
 
 ## 6. Cost Safety (Colab Compute Units)
 
+Google Colab can reclaim an idle CLI runtime after **~28 minutes** without runtime activity. The CLI records that as `session_terminated` `reason="pruned"`; an explicit stop is `reason="user_requested"`. The in-VM proxy watchdog cannot release the VM.
+
+For long sessions, start the host-side guard (10-minute `colab exec` heartbeat + real idle `colab stop`):
+
+```bash
+qwen4-worker guard --daemon          # background; logs in logs/colab_guard.log
+qwen4-worker guard --status          # guard PID + last Colab session event/reason
+qwen4-worker up --guard              # optionally auto-start it after a successful boot
+```
+
 Always remind the user (or run when instructed) to stop the remote Colab GPU VM once implementation sessions are finished:
 
 ```bash
-qwen4-worker down
+qwen4-worker down                    # also stops the guard daemon
 ```

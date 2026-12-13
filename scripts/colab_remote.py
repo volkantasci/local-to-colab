@@ -10,21 +10,26 @@ Supports layered configuration with strict precedence:
 Subcommands:
   - `up`     : Provision Colab GPU, boot Qwen 4 stack with overrides, update .env & restart Podman worker
   - `config` : Inspect (`show`), update (`set KEY=VALUE`), reset (`reset`), or launch interactive TUI
-  - `status` : Show active Colab sessions & local worker health
+  - `status` : Show active Colab sessions, guard state, local worker health & last termination reason
   - `logs`   : Tail remote Colab backend/proxy/cloudflared logs
-  - `down`   : Stop & release the billable Colab GPU VM cleanly
+  - `guard`  : Host-side keepalive (10-min Colab kernel heartbeat) + real idle `colab stop`
+  - `down`   : Stop & release the billable Colab GPU VM cleanly (also stops the guard)
 """
 
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import os
 import secrets
 import shutil
+import signal
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +39,12 @@ ENV_FILE = ROOT_DIR / ".env"
 PROFILES_FILE = ROOT_DIR / "config" / "profiles.yaml"
 PROXY_FILE = ROOT_DIR / "colab" / "auth_compat_proxy.py"
 BOOTSTRAP_FILE = ROOT_DIR / "colab" / "remote_bootstrap.py"
+
+# Local lifecycle/audit logs. `logs/` is gitignored.
+LOGS_DIR = ROOT_DIR / "logs"
+SESSION_LOG = LOGS_DIR / "colab_sessions.jsonl"
+GUARD_LOG = LOGS_DIR / "colab_guard.log"
+GUARD_PID_FILE = LOGS_DIR / "colab_guard.pid"
 
 sys.path.insert(0, str(SCRIPT_DIR))
 import colab_config  # noqa: E402
@@ -295,7 +306,7 @@ def cmd_up(args: argparse.Namespace) -> int:
     print_config_table(eff)
 
     if args.save:
-        colab_config.upsert_env_vars(env_file, eff.to_env_overrides())
+        colab_config.upsert_env_vars(env_file, eff.to_env_overrides(), source="up-save")
         print(f"[colab-remote] Saved effective overrides to {env_file}")
 
     if args.dry_run:
@@ -307,7 +318,7 @@ def cmd_up(args: argparse.Namespace) -> int:
     api_key = env.get("COLAB_API_KEY", "").strip()
     if not api_key or "replace-with" in api_key or len(api_key) < 16:
         api_key = "qwen4_" + secrets.token_urlsafe(36)
-        colab_config.upsert_env_vars(env_file, {"COLAB_API_KEY": api_key})
+        colab_config.upsert_env_vars(env_file, {"COLAB_API_KEY": api_key}, source="up-generate-key")
         print("[colab-remote] Generated new 256-bit COLAB_API_KEY and saved to .env.")
 
     session = eff.session
@@ -457,12 +468,31 @@ def cmd_up(args: argparse.Namespace) -> int:
             "COLAB_API_KEY": api_key,
             "COLAB_SERVED_MODEL": str(ready_payload["served_model"]),
         },
+        source="up-ready",
     )
     print(f"\n[colab-remote] Updated {env_file} with live endpoint: {ready_payload['base_url']}")
     print("[colab-remote] Restarting persistent Podman worker & verifying health ...")
     subprocess.run([str(ROOT_DIR / "scripts" / "worker.sh"), "restart"], check=True)
     subprocess.run([str(ROOT_DIR / "scripts" / "worker.sh"), "health"], check=True)
+    append_session_event(
+        {
+            "event": "up.ready",
+            "session": session,
+            "profile": str(ready_payload.get("profile", eff.profile)),
+            "gpu": str(ready_payload.get("gpu", eff.gpu)),
+            "base_url": str(ready_payload.get("base_url", "")),
+        }
+    )
     print("\n[colab-remote] Ready! Run `qwen4-worker smoke-test` or dispatch tasks.")
+    if getattr(args, "guard", False):
+        start_guard_daemon(
+            env_file,
+            session,
+            args.auth,
+            interval=int(env.get("COLAB_GUARD_INTERVAL_SECONDS", "600") or 600),
+            idle_timeout=eff.idle_timeout_minutes,
+            max_hours=float(env.get("COLAB_GUARD_MAX_HOURS", "12") or 12),
+        )
     print("[colab-remote] When finished, release the GPU VM with: qwen4-worker down")
     return 0
 
@@ -490,7 +520,7 @@ def cmd_config(args: argparse.Namespace) -> int:
         return 1
 
     if action == "reset":
-        colab_config.reset_env_overrides(env_file, profile=args.profile or None)
+        colab_config.reset_env_overrides(env_file, profile=args.profile or None, source="config-reset")
         eff = colab_config.resolve_config(env_path=env_file, profiles_path=PROFILES_FILE)
         print(f"[colab-config] Reset Colab overrides in {env_file} to profile '{eff.profile}' defaults.")
         print_config_table(eff)
@@ -545,10 +575,10 @@ def cmd_config(args: argparse.Namespace) -> int:
             # Switching profile alone clears stale hardware overrides so new profile defaults take effect
             for stale_k in ("COLAB_GPU", "COLAB_HIGH_MEM", "COLAB_QUANT", "COLAB_CTX_SIZE", "COLAB_PARALLEL", "COLAB_BATCH_SIZE", "COLAB_UBATCH_SIZE", "COLAB_LAZY_MODE", "COLAB_CACHE_KV", "COLAB_USE_VLLM"):
                 merged_env.pop(stale_k, None)
-            colab_config.reset_env_overrides(env_file, profile=updates["COLAB_PROFILE"])
+            colab_config.reset_env_overrides(env_file, profile=updates["COLAB_PROFILE"], source="config-set-profile")
         merged_env.update(updates)
         eff = colab_config.resolve_config(env_dict=merged_env, profiles_path=PROFILES_FILE)
-        colab_config.upsert_env_vars(env_file, updates)
+        colab_config.upsert_env_vars(env_file, updates, source="config-set")
         print(f"[colab-config] Updated {env_file}: {', '.join(f'{k}={v}' for k, v in updates.items())}")
         if {"COLAB_IDLE_TIMEOUT_MINUTES", "COLAB_REASONING_EFFORT"} & set(updates.keys()):
             live_res = colab_config.apply_live_config(env_file, eff)
@@ -558,6 +588,467 @@ def cmd_config(args: argparse.Namespace) -> int:
         return 0
 
     return 2
+
+
+def _utc_now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _ensure_logs_dir() -> None:
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def append_session_event(event: dict[str, Any]) -> None:
+    """Append a structured lifecycle event to logs/colab_sessions.jsonl."""
+    _ensure_logs_dir()
+    record = {"ts": _utc_now(), **event}
+    with SESSION_LOG.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def append_guard_log(message: str) -> None:
+    """Human-readable guard log (also mirrored to stdout)."""
+    _ensure_logs_dir()
+    line = f"{_utc_now()} {message}"
+    print(f"[guard] {message}", flush=True)
+    with GUARD_LOG.open("a", encoding="utf-8") as fh:
+        fh.write(line + "\n")
+
+
+def _pid_is_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _pid_looks_like_guard(pid: int) -> bool:
+    """Guard against PID reuse: only trust a PID whose cmdline is our guard process."""
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return False
+    cmdline = raw.replace(b"\0", b" ").decode("utf-8", errors="ignore")
+    return "colab_remote.py" in cmdline and "guard" in cmdline
+
+
+def read_guard_pid() -> int | None:
+    if not GUARD_PID_FILE.exists():
+        return None
+    try:
+        pid = int(GUARD_PID_FILE.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+    if pid > 0 and _pid_is_alive(pid) and _pid_looks_like_guard(pid):
+        return pid
+    try:
+        GUARD_PID_FILE.unlink()
+    except OSError:
+        pass
+    return None
+
+
+def stop_guard_daemon(*, quiet: bool = False) -> bool:
+    """Stop the background guard if it is running. Safe when no guard exists."""
+    pid = read_guard_pid()
+    if pid is None:
+        if not quiet:
+            print("[colab-remote] No guard daemon is running.")
+        return False
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    for _ in range(30):
+        if not _pid_is_alive(pid):
+            break
+        time.sleep(0.1)
+    if _pid_is_alive(pid):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    try:
+        GUARD_PID_FILE.unlink()
+    except OSError:
+        pass
+    if not quiet:
+        print(f"[colab-remote] Guard daemon stopped (pid={pid}).")
+    return True
+
+
+def colab_history_dir() -> Path:
+    override = os.environ.get("QWEN4_COLAB_HISTORY_DIR", "").strip()
+    if override:
+        return Path(override)
+    return Path.home() / ".config" / "colab-cli" / "history"
+
+
+def read_session_history(session: str) -> list[dict[str, Any]]:
+    """Read the Colab CLI history for a session, returning only small summary fields.
+
+    `session_terminated` with reason "pruned" means the CLI found the backend assignment
+    missing; "user_requested" means an explicit `colab stop`. The history lives beside
+    ~/.config/colab-cli/sessions.json and survives a pruned VM.
+    """
+    path = colab_history_dir() / f"{session}.jsonl"
+    if not path.exists():
+        return []
+    events: list[dict[str, Any]] = []
+    for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        try:
+            raw = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(raw, dict):
+            continue
+        # Never surface `code`/`outputs`: bootstrap history embeds env values such as
+        # COLAB_API_KEY. Only lifecycle metadata is safe to display or log.
+        events.append(
+            {
+                "timestamp": raw.get("timestamp", ""),
+                "event_type": raw.get("event_type", ""),
+                "reason": raw.get("reason", ""),
+            }
+        )
+    return events
+
+
+def last_session_event(session: str) -> dict[str, Any] | None:
+    events = read_session_history(session)
+    return events[-1] if events else None
+
+
+def format_history_event(event: dict[str, Any] | None) -> str:
+    if not event:
+        return "(no local session history)"
+    parts = [str(event.get("timestamp", "?")), str(event.get("event_type", "?"))]
+    if event.get("reason"):
+        parts.append(f"reason={event['reason']}")
+    return " ".join(parts)
+
+
+def _fetch_remote_health(env: dict[str, str]) -> dict[str, Any]:
+    base_url = (env.get("COLAB_API_BASE_URL") or "").strip().rstrip("/")
+    api_key = (env.get("COLAB_API_KEY") or "").strip()
+    if not base_url or "replace-with" in base_url or not api_key or "replace-with" in api_key:
+        return {"ok": False, "reason": "No live Colab endpoint configured in .env"}
+    req = urllib.request.Request(
+        f"{base_url}/health",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "User-Agent": "qwen4-guard/1.0",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+        data = json.loads(raw) if raw.strip() else {}
+        if not isinstance(data, dict):
+            data = {}
+        return {"ok": True, "data": data, "idle_seconds": float(data.get("idle_seconds") or 0.0)}
+    except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as exc:
+        return {"ok": False, "reason": str(exc)}
+
+
+def _session_gone_output(output: str) -> bool:
+    low = (output or "").lower()
+    return any(
+        marker in low
+        for marker in (
+            "not found",
+            "appears to be lost",
+            "http 404",
+            " 404 ",
+            "http 401",
+            "unauthenticated",
+            "invalid_grant",
+        )
+    )
+
+
+def run_guard_heartbeat(colab_bin: str, auth: str, session: str, timeout: int = 45) -> dict[str, Any]:
+    """Run a tiny Colab kernel exec to reset the platform's idle/assignment timer.
+
+    The CLI reuses the stored kernel_id (colab_cli/commands/execution.py) and does not
+    allocate a new VM, so this is a cheap host-side keepalive.
+    """
+    script = "print('qwen4 guard heartbeat')\n"
+    cmd = [colab_bin, f"--auth={auth}", "exec", "-s", session, "--timeout", str(timeout)]
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=script,
+            text=True,
+            capture_output=True,
+            timeout=max(30, int(timeout) + 30),
+        )
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "rc": None, "output": "heartbeat timeout", "session_gone": False}
+    output = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    return {
+        "ok": proc.returncode == 0,
+        "rc": proc.returncode,
+        "output": output[-1200:],
+        "session_gone": _session_gone_output(output),
+    }
+
+
+def stop_colab_session(colab_bin: str, auth: str, session: str) -> dict[str, Any]:
+    proc = subprocess.run(
+        [colab_bin, f"--auth={auth}", "stop", "-s", session],
+        text=True,
+        capture_output=True,
+    )
+    output = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    return {
+        "ok": proc.returncode == 0,
+        "rc": proc.returncode,
+        "output": output.strip(),
+        "not_found": "not found" in output.lower(),
+    }
+
+
+def guard_cycle(
+    session: str,
+    auth: str,
+    *,
+    colab_bin: str,
+    env: dict[str, str],
+    idle_timeout_minutes: int,
+    max_hours: float,
+    started_at: float,
+) -> dict[str, Any]:
+    """One guard iteration: max-lifetime check, idle stop, then keepalive heartbeat."""
+    record: dict[str, Any] = {"session": session, "idle_timeout_minutes": idle_timeout_minutes}
+
+    if max_hours > 0 and (time.monotonic() - started_at) >= max_hours * 3600:
+        stop = stop_colab_session(colab_bin, auth, session)
+        record.update(event="guard.max_hours_stop", action="max_hours_stop", stop=stop)
+        append_session_event(record)
+        append_guard_log(f"max lifetime reached ({max_hours}h); stop rc={stop['rc']}")
+        return record
+
+    if idle_timeout_minutes > 0:
+        health = _fetch_remote_health(env)
+        record["health"] = health
+        if health.get("ok"):
+            idle = float(health.get("idle_seconds") or 0.0)
+            record["idle_seconds"] = idle
+            if idle >= idle_timeout_minutes * 60:
+                stop = stop_colab_session(colab_bin, auth, session)
+                record.update(event="guard.idle_stop", action="idle_stop", stop=stop)
+                append_session_event(record)
+                append_guard_log(
+                    f"idle={idle:.1f}s >= {idle_timeout_minutes}m; stopped GPU (rc={stop['rc']})"
+                )
+                return record
+        else:
+            record["health_error"] = health.get("reason", "unknown")
+            append_guard_log(f"health unavailable ({record['health_error']}); keepalive continues")
+
+    heartbeat = run_guard_heartbeat(colab_bin, auth, session)
+    record["heartbeat"] = heartbeat
+    if heartbeat["ok"]:
+        record.update(event="guard.heartbeat", action="heartbeat_ok")
+        append_session_event(record)
+        append_guard_log("heartbeat ok")
+    elif heartbeat["session_gone"]:
+        last = last_session_event(session)
+        record.update(
+            event="guard.session_gone",
+            action="session_gone",
+            last_session_event=last,
+        )
+        append_session_event(record)
+        append_guard_log(
+            f"session is gone; last CLI event: {format_history_event(last)}"
+        )
+    else:
+        record.update(event="guard.heartbeat_failed", action="heartbeat_failed")
+        append_session_event(record)
+        append_guard_log(
+            f"heartbeat failed rc={heartbeat.get('rc')}: {str(heartbeat.get('output', ''))[-300:]}"
+        )
+    return record
+
+
+def start_guard_daemon(
+    env_file: Path,
+    session: str,
+    auth: str,
+    *,
+    interval: int,
+    idle_timeout: int,
+    max_hours: float,
+) -> int:
+    existing = read_guard_pid()
+    if existing is not None:
+        print(f"[colab-remote] Guard daemon already running (pid={existing}).")
+        return 0
+    _ensure_logs_dir()
+    cmd = [
+        sys.executable,
+        str(Path(__file__).resolve()),
+        "--env-file",
+        str(env_file),
+        "--session",
+        session,
+        "--auth",
+        auth,
+        "guard",
+        "--foreground",
+        "--interval",
+        str(interval),
+        "--idle-timeout",
+        str(idle_timeout),
+        "--max-hours",
+        str(max_hours),
+    ]
+    with GUARD_LOG.open("a", encoding="utf-8") as log_fh:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            cwd=str(ROOT_DIR),
+        )
+    GUARD_PID_FILE.write_text(str(proc.pid), encoding="utf-8")
+    print(
+        f"[colab-remote] Guard daemon started (pid={proc.pid}, interval={interval}s, "
+        f"idle={idle_timeout}m, max={max_hours}h). Log: {GUARD_LOG}"
+    )
+    return 0
+
+
+def print_guard_status(session: str) -> None:
+    print("\n=== Guard & Session History ===")
+    pid = read_guard_pid()
+    print(f"Guard: {'running (pid=' + str(pid) + ')' if pid else 'not running'}")
+    events = read_session_history(session)
+    if not events:
+        print("  (no local Colab CLI history for this session)")
+        return
+    for event in events[-3:]:
+        print(f"  {format_history_event(event)}")
+    terminations = [e for e in events if e.get("event_type") == "session_terminated"]
+    if terminations:
+        last = terminations[-1]
+        reason = last.get("reason") or "unknown"
+        meaning = {
+            "pruned": "backend reclaim / assignment missing (not a user stop)",
+            "user_requested": "explicit colab stop",
+        }.get(reason, reason)
+        print(f"Last termination: {last.get('timestamp', '?')} reason={reason} ({meaning})")
+
+
+def cmd_guard(args: argparse.Namespace) -> int:
+    env_file = Path(args.env_file)
+    eff = colab_config.resolve_config(
+        cli_overrides={"session": args.session} if args.session else None,
+        env_path=env_file,
+        profiles_path=PROFILES_FILE,
+    )
+    env = colab_config.load_env_file(env_file)
+    session = eff.session
+
+    if args.stop:
+        stop_guard_daemon()
+        append_session_event({"event": "guard.stop_requested", "session": session})
+        return 0
+    if args.status:
+        print_guard_status(session)
+        return 0
+
+    colab_bin = find_colab_bin()
+    interval = int(args.interval if args.interval is not None else (env.get("COLAB_GUARD_INTERVAL_SECONDS", "600") or 600))
+    idle_timeout = int(args.idle_timeout if args.idle_timeout is not None else eff.idle_timeout_minutes)
+    max_hours = float(args.max_hours if args.max_hours is not None else (env.get("COLAB_GUARD_MAX_HOURS", "12") or 12))
+
+    if args.daemon:
+        return start_guard_daemon(
+            env_file,
+            session,
+            args.auth,
+            interval=interval,
+            idle_timeout=idle_timeout,
+            max_hours=max_hours,
+        )
+
+    started_at = time.monotonic()
+    if args.once:
+        record = guard_cycle(
+            session,
+            args.auth,
+            colab_bin=colab_bin,
+            env=env,
+            idle_timeout_minutes=idle_timeout,
+            max_hours=max_hours,
+            started_at=started_at,
+        )
+        print(json.dumps(record, indent=2))
+        return 0 if record.get("action") != "session_gone" else 1
+
+    # Foreground loop (also used by --daemon via --foreground).
+    existing = read_guard_pid()
+    if existing is not None and existing != os.getpid():
+        print(f"[colab-remote] Guard already running (pid={existing}); refusing duplicate.")
+        return 1
+    _ensure_logs_dir()
+    GUARD_PID_FILE.write_text(str(os.getpid()), encoding="utf-8")
+    stop_requested = {"flag": False}
+
+    def _handle_signal(_signum: int, _frame: Any) -> None:
+        stop_requested["flag"] = True
+
+    signal.signal(signal.SIGTERM, _handle_signal)
+    signal.signal(signal.SIGINT, _handle_signal)
+    append_session_event(
+        {
+            "event": "guard.started",
+            "session": session,
+            "interval_seconds": interval,
+            "idle_timeout_minutes": idle_timeout,
+            "max_hours": max_hours,
+        }
+    )
+    append_guard_log(
+        f"started session={session} interval={interval}s idle={idle_timeout}m max={max_hours}h"
+    )
+    exit_code = 0
+    try:
+        while not stop_requested["flag"]:
+            record = guard_cycle(
+                session,
+                args.auth,
+                colab_bin=colab_bin,
+                env=env,
+                idle_timeout_minutes=idle_timeout,
+                max_hours=max_hours,
+                started_at=started_at,
+            )
+            if record.get("action") in ("idle_stop", "max_hours_stop"):
+                break
+            if record.get("action") == "session_gone":
+                exit_code = 1
+                break
+            for _ in range(max(1, interval)):
+                if stop_requested["flag"]:
+                    break
+                time.sleep(1)
+    finally:
+        try:
+            if GUARD_PID_FILE.exists() and GUARD_PID_FILE.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                GUARD_PID_FILE.unlink()
+        except OSError:
+            pass
+        append_session_event({"event": "guard.stopped", "session": session, "exit_code": exit_code})
+        append_guard_log(f"stopped (exit={exit_code})")
+    return exit_code
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -572,6 +1063,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     subprocess.run([colab_bin, f"--auth={args.auth}", "status", "-s", eff.session], check=False)
     print("\n=== Worker & Endpoint Health ===")
     subprocess.run([str(ROOT_DIR / "scripts" / "worker.sh"), "health"], check=False)
+    print_guard_status(eff.session)
     return 0
 
 
@@ -711,7 +1203,7 @@ def cmd_reconnect(args: argparse.Namespace) -> int:
     if not new_base_url:
         raise SystemExit("Remote reconnect finished without emitting QWEN4_RECONNECT_JSON.")
 
-    colab_config.upsert_env_vars(env_file, {"COLAB_API_BASE_URL": new_base_url})
+    colab_config.upsert_env_vars(env_file, {"COLAB_API_BASE_URL": new_base_url}, source="reconnect")
     print(f"[colab-remote] Updated {env_file} with new endpoint: {new_base_url}")
     print("[colab-remote] Restarting persistent Podman worker & verifying health ...")
     subprocess.run([str(ROOT_DIR / "scripts" / "worker.sh"), "restart"], check=True)
@@ -726,9 +1218,30 @@ def cmd_down(args: argparse.Namespace) -> int:
         cli_overrides={"session": args.session} if args.session else None,
         env_path=Path(args.env_file),
     )
-    print(f"[colab-remote] Stopping Colab session '{eff.session}' to stop compute billing ...")
-    proc = subprocess.run([colab_bin, f"--auth={args.auth}", "stop", "-s", eff.session])
-    return proc.returncode
+    stop_guard_daemon(quiet=True)
+    print(f"[colab-remote] Releasing Colab session '{eff.session}' to stop compute billing ...")
+    stop = stop_colab_session(colab_bin, args.auth, eff.session)
+    if stop["ok"]:
+        append_session_event({"event": "down.done", "session": eff.session, "stop_rc": stop["rc"]})
+        print(f"[colab-remote] Colab session '{eff.session}' stopped; GPU released.")
+        return 0
+    if stop["not_found"]:
+        append_session_event({"event": "down.absent", "session": eff.session})
+        print(
+            f"[colab-remote] No active Colab session '{eff.session}'; nothing to stop "
+            "(GPU appears already released)."
+        )
+        return 0
+    append_session_event(
+        {"event": "down.failed", "session": eff.session, "stop_rc": stop["rc"], "output": stop["output"][-500:]}
+    )
+    print(
+        f"[colab-remote] Failed to stop Colab session '{eff.session}' (exit {stop['rc']}).",
+        file=sys.stderr,
+    )
+    if stop["output"]:
+        print(stop["output"], file=sys.stderr)
+    return stop["rc"] or 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -766,6 +1279,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--recreate", action="store_true", help="Stop and recreate the Colab session from scratch")
     p_up.add_argument("--provision-retries", type=int, default=None, help="Max attempts on transient Colab 503 GPU capacity errors (default: COLAB_PROVISION_RETRIES or 5)")
     p_up.add_argument("--provision-wait", type=float, default=None, help="Initial backoff seconds between capacity retries, capped at 60s (default: COLAB_PROVISION_WAIT_SECONDS or 20)")
+    p_up.add_argument("--guard", action="store_true", help="Start the host-side guard daemon after a successful boot (keepalive + real idle stop)")
 
     p_cfg = sub.add_parser("config", help="Show, set, or reset Colab config overrides in .env")
     cfg_sub = p_cfg.add_subparsers(dest="config_action", required=True)
@@ -791,6 +1305,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_reconnect.add_argument("--auth", choices=("oauth2", "adc"), default=argparse.SUPPRESS, help="google-colab-cli auth mode")
     p_reconnect.add_argument("--dry-run", action="store_true", help="Print session & tunnel target without calling colab")
 
+    p_guard = sub.add_parser(
+        "guard",
+        help="Host-side keepalive: periodic Colab kernel heartbeat + real idle GPU stop",
+    )
+    p_guard.add_argument("--session", "-s", default=argparse.SUPPRESS, help="Override Colab CLI session name")
+    p_guard.add_argument("--env-file", default=argparse.SUPPRESS, help="Path to local .env file")
+    p_guard.add_argument("--auth", choices=("oauth2", "adc"), default=argparse.SUPPRESS, help="google-colab-cli auth mode")
+    p_guard.add_argument("--foreground", action="store_true", help=argparse.SUPPRESS)
+    p_guard.add_argument("--daemon", action="store_true", help="Start the guard in the background (PID file + logs/)")
+    p_guard.add_argument("--stop", action="store_true", help="Stop a running guard daemon")
+    p_guard.add_argument("--status", action="store_true", help="Show guard status and recent session lifecycle events")
+    p_guard.add_argument("--once", action="store_true", help="Run one guard cycle and exit")
+    p_guard.add_argument("--interval", type=int, default=None, help="Seconds between guard cycles (default: COLAB_GUARD_INTERVAL_SECONDS or 600)")
+    p_guard.add_argument("--idle-timeout", type=int, default=None, help="Stop the GPU after N idle minutes, 0=disabled (default: COLAB_IDLE_TIMEOUT_MINUTES)")
+    p_guard.add_argument("--max-hours", type=float, default=None, help="Safety cap: stop the GPU after N hours (default: COLAB_GUARD_MAX_HOURS or 12)")
+
     sub.add_parser("down", help="Stop and release the remote Colab GPU VM")
     return parser
 
@@ -808,6 +1338,8 @@ def main() -> int:
         return cmd_logs(args)
     if args.command == "reconnect":
         return cmd_reconnect(args)
+    if args.command == "guard":
+        return cmd_guard(args)
     if args.command == "down":
         return cmd_down(args)
     return 2

@@ -627,6 +627,7 @@ async def anthropic_messages(request: Request) -> Response:
                     try:
                         async for chunk in resp.aiter_raw():
                             if chunk:
+                                touch_activity()
                                 yield chunk
                     finally:
                         await resp.aclose()
@@ -810,6 +811,7 @@ async def catch_all_proxy(full_path: str, request: Request) -> Response:
             try:
                 async for chunk in upstream_resp.aiter_raw():
                     if chunk:
+                        touch_activity()
                         yield chunk
             finally:
                 await upstream_resp.aclose()

@@ -869,13 +869,13 @@ class Qwen4ConfigApp(App[str | None]):
             # Auto-heal cleanly if user tries to save an unsafe combination!
             fixed, fixes = colab_config.auto_fix_config(self.cfg)
             self._apply_cfg_to_widgets(fixed)
-            colab_config.upsert_env_vars(self.env_path, fixed.to_env_overrides())
+            colab_config.upsert_env_vars(self.env_path, fixed.to_env_overrides(), source="tui-auto-fix")
             note = f"Auto-repaired unsafe combo & saved safe config ({'; '.join(fixes[:2])})"
             self._set_banner(f"✓ {note}", level="warn")
             self.notify(note, severity="warning", timeout=5)
             return True
 
-        colab_config.upsert_env_vars(self.env_path, self.cfg.to_env_overrides())
+        colab_config.upsert_env_vars(self.env_path, self.cfg.to_env_overrides(), source="tui-save")
         idle_label = f"{self.cfg.idle_timeout_minutes}m" if self.cfg.idle_timeout_minutes > 0 else "OFF"
         if try_live:
             live_res = colab_config.apply_live_config(self.env_path, self.cfg, timeout=2.0)
@@ -898,7 +898,7 @@ class Qwen4ConfigApp(App[str | None]):
 
     def action_apply_live(self) -> None:
         self._refresh_dashboard()
-        colab_config.upsert_env_vars(self.env_path, self.cfg.to_env_overrides())
+        colab_config.upsert_env_vars(self.env_path, self.cfg.to_env_overrides(), source="tui-apply-live")
         live_res = colab_config.apply_live_config(self.env_path, self.cfg, timeout=5.0)
         idle_label = f"{self.cfg.idle_timeout_minutes}m" if self.cfg.idle_timeout_minutes > 0 else "OFF"
         if live_res.get("ok"):
@@ -927,7 +927,7 @@ class Qwen4ConfigApp(App[str | None]):
     def action_reset_profile(self) -> None:
         gpu_target = str(self.query_one("#sel-gpu-target", Select).value)
         _, _, profile = GPU_TARGET_META.get(gpu_target, ("L4", False, "pro-l4-24gb"))
-        colab_config.reset_env_overrides(self.env_path, profile=profile)
+        colab_config.reset_env_overrides(self.env_path, profile=profile, source="tui-reset")
         self._apply_preset(gpu_target)
         self._set_banner(f"✓ Reset {self.env_path} overrides to clean '{profile}' defaults.", level="ok")
 

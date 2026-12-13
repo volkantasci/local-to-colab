@@ -274,12 +274,16 @@ Usage: qwen4-worker <command> [args...]
 Commands (run from ANY project directory):
   attach [DIR]            Mount DIR (default: .) into Podman /workspace (~1s, keeps Colab running)
   up [--here] [FLAGS...]  Boot Colab Qwen 4 with CLI overrides (--profile, --gpu, --quant, --ctx-size,
-                          --parallel, --reasoning, --no-mtp, --lazy-mode, --cache-kv, --save, --dry-run)
+                          --parallel, --reasoning, --no-mtp, --lazy-mode, --cache-kv, --save, --dry-run,
+                          --guard to auto-start the host-side keepalive/idle-stop daemon)
   config [show|set|reset|apply] Open TUI (no args) or show/set/reset/live-apply .env config
   tui                     Open interactive Terminal UI configurator directly
-  down                    Stop and release Colab GPU VM (stops compute billing)
+  guard [--daemon|--stop|--status|--once]
+                          Host-side keepalive + real idle stop (10-min Colab kernel heartbeat;
+                          stops the GPU when COLAB_IDLE_TIMEOUT_MINUTES is reached)
+  down                    Stop and release Colab GPU VM (also stops the guard daemon)
   reconnect [--dry-run]   Refresh a dropped Cloudflare tunnel without restarting the LLM backend
-  status                  Show attached workspace, Podman worker, and Colab sessions
+  status                  Show attached workspace, Podman worker, Colab sessions, guard, and last session event
   health                  Check Podman worker (tools, sandbox, Claude pre-flight) + Colab Qwen 4 /health
   logs [--container]      Tail remote Colab logs (or local Podman logs with --container)
   watch [--all] [--run]   Watch Qwen 4 worker live transcript (read-only; Ctrl+C stops watch only)
@@ -313,6 +317,7 @@ case "${subcmd}" in
   up)              cmd_up "$@" ;;
   config)          cmd_config "$@" ;;
   tui|ui)          exec "${PY}" "${ORCH_DIR}/scripts/colab_tui.py" --env-file "${ENV_FILE}" "$@" ;;
+  guard)           exec "${PY}" "${ORCH_DIR}/scripts/colab_remote.py" --env-file "${ENV_FILE}" guard "$@" ;;
   down)            cmd_down "$@" ;;
   reconnect)       cmd_reconnect "$@" ;;
   status)          cmd_status "$@" ;;

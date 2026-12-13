@@ -10,6 +10,7 @@ Precedence (highest -> lowest):
 
 from __future__ import annotations
 
+import datetime
 import json
 import re
 import urllib.error
@@ -155,7 +156,46 @@ def load_env_file(env_path: Path = DEFAULT_ENV_PATH) -> dict[str, str]:
     return env
 
 
-def upsert_env_vars(env_path: Path, updates: dict[str, str]) -> None:
+SECRET_ENV_MARKERS = ("TOKEN", "SECRET", "PASSWORD", "API_KEY", "PRIVATE_KEY")
+
+
+def _is_secret_env_key(key: str) -> bool:
+    upper = key.upper()
+    return any(marker in upper for marker in SECRET_ENV_MARKERS)
+
+
+def _config_change_log_path(env_path: Path) -> Path:
+    return env_path.parent / "logs" / "config_changes.jsonl"
+
+
+def _log_config_change(env_path: Path, source: str, changes: dict[str, dict[str, Any]]) -> None:
+    """Append a tamper-evident trace of every .env mutation (secret values redacted)."""
+    if not changes:
+        return
+    log_path = _config_change_log_path(env_path)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    record = {
+        "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+        "source": source,
+        "env_file": str(env_path),
+        "changes": changes,
+    }
+    with log_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def _redact_changes(changes: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    out: dict[str, dict[str, Any]] = {}
+    for key, value in changes.items():
+        if _is_secret_env_key(key):
+            out[key] = {"old": "<redacted>", "new": "<redacted>"}
+        else:
+            out[key] = value
+    return out
+
+
+def upsert_env_vars(env_path: Path, updates: dict[str, str], *, source: str = "unknown") -> None:
+    old_values = load_env_file(env_path)
     if not env_path.exists():
         example = ROOT_DIR / ".env.example"
         lines = example.read_text(encoding="utf-8").splitlines() if example.exists() else []
@@ -176,11 +216,19 @@ def upsert_env_vars(env_path: Path, updates: dict[str, str]) -> None:
 
     env_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
 
+    changed = {
+        key: {"old": old_values.get(key), "new": value}
+        for key, value in updates.items()
+        if old_values.get(key) != value
+    }
+    _log_config_change(env_path, source, _redact_changes(changed))
 
-def reset_env_overrides(env_path: Path, profile: str | None = None) -> None:
+
+def reset_env_overrides(env_path: Path, profile: str | None = None, *, source: str = "config-reset") -> None:
     """Remove all Colab override keys from .env while preserving secrets, tunnel URL, and WORKSPACE_DIR."""
     if not env_path.exists():
         return
+    old_values = load_env_file(env_path)
     remove_set = set(OVERRIDE_ENV_KEYS) - {"COLAB_PROFILE"}
     lines = env_path.read_text(encoding="utf-8").splitlines()
     out: list[str] = []
@@ -199,6 +247,15 @@ def reset_env_overrides(env_path: Path, profile: str | None = None) -> None:
     if profile and not profile_updated:
         out.append(f"COLAB_PROFILE={profile}")
     env_path.write_text("\n".join(out) + "\n", encoding="utf-8")
+
+    new_values = load_env_file(env_path)
+    changes: dict[str, dict[str, Any]] = {}
+    for key in remove_set:
+        if key in old_values and key not in new_values:
+            changes[key] = {"old": old_values[key], "new": None}
+    if profile and old_values.get("COLAB_PROFILE") != profile:
+        changes["COLAB_PROFILE"] = {"old": old_values.get("COLAB_PROFILE"), "new": profile}
+    _log_config_change(env_path, source, _redact_changes(changes))
 
 
 def _parse_bool(val: Any) -> bool:
