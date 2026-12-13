@@ -1,20 +1,28 @@
 #!/usr/bin/env python3
 """
-Interactive Terminal UI (Textual) for Configuring Local-to-Colab Qwen 4.
+Qwen 4 Colab Studio — Bulletproof Interactive Terminal UI (Textual).
 
-Launch via:
-  - `qwen4-worker config`
+Launch from ANY project directory via:
   - `qwen4-worker tui`
+  - `qwen4-worker config`
   - `make colab-tui`
+
+Guarantees:
+  - Graceful recovery even if `.env` contains manually corrupted values.
+  - Zero invalid numeric input crashes (validated dropdowns + sanitized session input).
+  - Live hardware guards: disables incompatible vLLM FP8 on <80GB GPUs, flags VRAM OOM
+    and Free-T4 host RAM hazards, blocks OOM launches, and offers 1-click Auto-Fix [Ctrl+F].
 """
 
 from __future__ import annotations
 
 import argparse
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 from textual import on
 from textual.app import App, ComposeResult
@@ -28,168 +36,348 @@ sys.path.insert(0, str(SCRIPT_DIR))
 
 import colab_config  # noqa: E402
 
-CTX_OPTIONS = [
-    ("32K (32,768)", 32768),
-    ("64K (65,536)", 65536),
-    ("96K (98,304)", 98304),
-    ("128K (131,072)", 131072),
-    ("192K (196,608)", 196608),
-    ("256K (262,144)", 262144),
+# Distinct GPU target selector (removes A100 40GB vs A100 80GB ambiguity)
+GPU_TARGET_OPTIONS: list[tuple[str, str]] = [
+    ("T4 — 16 GB VRAM (Free Tier)", "T4"),
+    ("L4 — 24 GB VRAM (Pro · Sweet Spot ★)", "L4"),
+    ("A100 40GB — 40 GB VRAM (Pro · High Speed)", "A100-40GB"),
+    ("A100 80GB — 80 GB VRAM (Pro+/Ultra · Max Quality)", "A100-80GB"),
+    ("H100 80GB — 80 GB VRAM (Enterprise · Fastest)", "H100"),
 ]
 
-PARALLEL_OPTIONS = [
-    ("1 slot (max context per task)", 1),
-    ("2 slots (2 parallel workers)", 2),
-    ("4 slots (A100/H100 batch)", 4),
+GPU_TARGET_META: dict[str, tuple[str, bool, str]] = {
+    "T4": ("T4", False, "free-t4-16gb"),
+    "L4": ("L4", False, "pro-l4-24gb"),
+    "A100-40GB": ("A100", False, "pro-a100-40gb"),
+    "A100-80GB": ("A100", True, "ultra-a100-80gb"),
+    "H100": ("H100", True, "ultra-a100-80gb"),
+}
+
+CTX_OPTIONS: list[tuple[str, int]] = [
+    ("32K  (32,768 tokens)", 32768),
+    ("64K  (65,536 tokens)", 65536),
+    ("96K  (98,304 tokens)", 98304),
+    ("128K (131,072 tokens · L4/A100 ★)", 131072),
+    ("192K (196,608 tokens)", 196608),
+    ("256K (262,144 tokens · 80GB)", 262144),
 ]
 
-LAZY_OPTIONS = [
-    ("off — Pin Engram in Host RAM (L4/A100 fast)", "off"),
-    ("on  — Stream Engram from SSD (Free T4 12GB RAM)", "on"),
+PARALLEL_OPTIONS: list[tuple[str, int]] = [
+    ("1 slot  (single worker)", 1),
+    ("2 slots (unified KV · parallel ★)", 2),
+    ("4 slots (80GB heavy batch)", 4),
+]
+
+LAZY_OPTIONS: list[tuple[str, str]] = [
+    ("off  — Pin Engram in Host RAM (L4/A100 fast ★)", "off"),
+    ("on   — Stream Engram from SSD (Free T4 12GB RAM)", "on"),
     ("auto — Lazy only for >4GB tensors", "auto"),
 ]
 
-KV_OPTIONS = [
-    ("q8_0 (recommended quality/VRAM)", "q8_0"),
-    ("q4_0 (lowest KV VRAM)", "q4_0"),
-    ("f16  (full precision KV)", "f16"),
+KV_OPTIONS: list[tuple[str, str]] = [
+    ("q8_0 — Recommended balance ★", "q8_0"),
+    ("q4_0 — Lowest KV VRAM", "q4_0"),
+    ("f16  — Uncompressed KV", "f16"),
 ]
 
-REASONING_OPTIONS = [
-    ("low   — Fast Supervisor->Worker default (2-3x faster)", "low"),
-    ("high  — Deep reasoning for hard architecture/debug", "high"),
+REASONING_OPTIONS: list[tuple[str, str]] = [
+    ("low   — Fast Supervisor->Worker ★ (2-3x faster)", "low"),
+    ("high  — Deep reasoning (hard architecture/debug)", "high"),
     ("xhigh — Maximum thinking depth", "xhigh"),
     ("off   — Disable thinking completely", "off"),
     ("auto  — Model default", "auto"),
 ]
 
-MTP_DRAFT_OPTIONS = [
+MTP_DRAFT_OPTIONS: list[tuple[str, int]] = [
     ("2 tokens", 2),
-    ("3 tokens (recommended)", 3),
+    ("3 tokens ★ (optimal)", 3),
     ("4 tokens", 4),
 ]
 
+BATCH_OPTIONS: list[tuple[str, int]] = [
+    ("512", 512),
+    ("1024", 1024),
+    ("2048 ★", 2048),
+    ("4096", 4096),
+]
 
-def _profile_options() -> list[tuple[str, str]]:
-    profiles = colab_config.load_profiles()["profiles"]
-    labels = {
-        "free-t4-16gb": "free-t4-16gb — Free T4 16GB (UD-IQ2_XXS)",
-        "pro-l4-24gb": "pro-l4-24gb — Pro L4 24GB (UD-IQ4_XS)",
-        "pro-a100-40gb": "pro-a100-40gb — Pro A100 40GB (UD-Q6_K_XL)",
-        "ultra-a100-80gb": "ultra-a100-80gb — A100/H100 80GB (UD-Q8_K_XL / vLLM)",
-    }
-    return [(labels.get(k, k), k) for k in profiles.keys()]
+UBATCH_OPTIONS: list[tuple[str, int]] = [
+    ("256  (ultra-low VRAM)", 256),
+    ("512  ★ (L4 + MTP safe)", 512),
+    ("1024 (A100 / H100 fast prefill)", 1024),
+]
+
+TEMP_OPTIONS: list[tuple[str, str]] = [
+    ("0.0 (deterministic)", "0.0"),
+    ("0.3 (strict)", "0.3"),
+    ("0.6 (balanced)", "0.6"),
+    ("0.7 (Qwen4 non-thinking)", "0.7"),
+    ("1.0 ★ (Qwen4 thinking default)", "1.0"),
+]
+
+PENALTY_OPTIONS: list[tuple[str, str]] = [
+    ("0.0 ★ (default)", "0.0"),
+    ("0.2 (mild anti-loop)", "0.2"),
+    ("0.5 (moderate)", "0.5"),
+    ("1.0 (strong)", "1.0"),
+    ("1.5 (non-thinking)", "1.5"),
+]
 
 
 def _quant_options() -> list[tuple[str, str]]:
     return [
-        (f"{name} ({info['weights_gb']:.2f} GB — {info['tier_hint']})", name)
+        (f"{name:<11}  {info['weights_gb']:>5.2f} GB  ·  {info['tier_hint']}", name)
         for name, info in colab_config.QUANT_CATALOG.items()
     ]
 
 
-def _gpu_options() -> list[tuple[str, str]]:
-    return [(f"{g} — {colab_config.GPU_SPECS[g]['label']}", g) for g in colab_config.ALLOWED_GPUS]
+def _nearest_option(value: Any, options: list[tuple[str, Any]]) -> Any:
+    valid = [v for _, v in options]
+    if value in valid:
+        return value
+    if isinstance(value, (int, float)) and all(isinstance(v, (int, float)) for v in valid):
+        return min(valid, key=lambda v: abs(v - value))
+    return valid[0]
+
+
+def _nearest_float_str(value: float, options: list[tuple[str, str]]) -> str:
+    valid = [v for _, v in options]
+    return min(valid, key=lambda s: abs(float(s) - value))
+
+
+def _cfg_to_gpu_target(cfg: colab_config.EffectiveColabConfig) -> str:
+    g = cfg.gpu.upper()
+    if g == "T4":
+        return "T4"
+    if g == "H100":
+        return "H100"
+    if g == "A100":
+        return "A100-80GB" if (cfg.high_mem or cfg.profile == "ultra-a100-80gb") else "A100-40GB"
+    return "L4"
 
 
 class Qwen4ConfigApp(App[str | None]):
-    """Interactive Colab Qwen 4 Configuration TUI."""
+    """Bulletproof, modern Textual dashboard for configuring Colab Qwen 4."""
 
-    TITLE = "Local-to-Colab Qwen 4 Configurator"
-    SUB_TITLE = "Edit .env defaults, preview VRAM & speed, or launch Colab"
+    TITLE = "QWEN 4 COLAB STUDIO"
+    SUB_TITLE = "Bulletproof GPU, Quantization, MTP & Context Configurator"
 
     CSS = """
     Screen {
-        background: $surface;
+        background: #0d1117;
+        color: #e6edf3;
     }
+
+    Header {
+        background: #161b22;
+        color: #58a6ff;
+        text-style: bold;
+    }
+
+    Footer {
+        background: #161b22;
+    }
+
     #root-scroll {
         height: 1fr;
         padding: 1 2;
     }
-    #main-columns {
+
+    #preset-strip {
+        height: auto;
+        width: 100%;
+        padding: 0 0 1 0;
+        align-horizontal: center;
+    }
+
+    #preset-strip > Button {
+        margin: 0 1;
+        min-width: 18;
+        height: 3;
+        border: tall #30363d;
+        background: #161b22;
+        color: #c9d1d9;
+    }
+
+    #preset-strip > Button.preset-active {
+        background: #1f6feb;
+        color: #ffffff;
+        text-style: bold;
+        border: tall #58a6ff;
+    }
+
+    #dashboard-strip {
+        height: auto;
+        width: 100%;
+        margin-bottom: 1;
+    }
+
+    .dash-card {
+        width: 1fr;
+        height: auto;
+        background: #161b22;
+        border: round #30363d;
+        border-title-color: #58a6ff;
+        border-title-style: bold;
+        padding: 1 2;
+        margin: 0 1 0 0;
+    }
+
+    #vram-card.safe {
+        border: round #2ea043;
+        border-title-color: #3fb950;
+    }
+
+    #vram-card.tight {
+        border: round #d29922;
+        border-title-color: #e3b341;
+    }
+
+    #vram-card.oom {
+        border: round #f85149;
+        border-title-color: #ff7b72;
+    }
+
+    #vram-headline {
+        text-style: bold;
+    }
+
+    #vram-bar {
+        margin: 1 0;
+        width: 100%;
+    }
+
+    #vram-detail {
+        color: #8b949e;
+    }
+
+    #vram-warning {
+        color: #ff7b72;
+        text-style: bold;
+        margin-top: 1;
+    }
+
+    #speed-headline {
+        color: #39c5cf;
+        text-style: bold;
+    }
+
+    #speed-meta {
+        color: #c9d1d9;
+        margin-top: 1;
+    }
+
+    #workspace-meta {
+        color: #8b949e;
+        margin-top: 1;
+    }
+
+    #config-columns {
         height: auto;
         width: 100%;
     }
-    .pane {
+
+    .cfg-card {
         width: 1fr;
         height: auto;
-        border: round $primary;
+        background: #161b22;
+        border: round #30363d;
+        border-title-color: #79c0ff;
+        border-title-style: bold;
         padding: 1 2;
         margin: 0 1 1 0;
-        background: $panel;
     }
-    .section-title {
-        text-style: bold;
-        color: $accent;
-        margin-bottom: 1;
-    }
+
     .field-label {
         margin-top: 1;
-        color: $text-muted;
+        color: #8b949e;
     }
-    .inline-row {
+
+    Select {
+        margin-top: 0;
+    }
+
+    .switch-row {
         height: auto;
         width: 100%;
         align-vertical: middle;
         margin-top: 1;
+        padding: 0 1;
+        background: #0d1117;
+        border: round #21262d;
     }
-    .inline-row > Label {
+
+    .switch-row > Label {
         width: 1fr;
+        color: #e6edf3;
     }
-    .small-input-row {
+
+    .two-col {
         height: auto;
         width: 100%;
         margin-top: 1;
     }
-    .small-input-col {
+
+    .two-col-item {
         width: 1fr;
         height: auto;
         margin-right: 1;
     }
-    #telemetry-box {
-        border: round $success;
-        padding: 1 2;
-        margin-top: 1;
-        height: auto;
-        background: $surface-darken-1;
-    }
-    #telemetry-box.tight {
-        border: round $warning;
-    }
-    #telemetry-box.oom {
-        border: round $error;
-    }
-    #vram-bar {
-        margin: 1 0;
-    }
-    #cli-preview {
-        color: $text-muted;
-        margin-top: 1;
-    }
-    #status-line {
-        height: auto;
-        margin: 0 1 1 0;
-        color: $success;
-        text-style: bold;
-    }
-    #status-line.error {
-        color: $error;
-    }
-    #actions-bar {
+
+    #bottom-dock {
         height: auto;
         width: 100%;
-        margin-top: 1;
-        align-horizontal: center;
+        background: #161b22;
+        border-top: solid #30363d;
+        padding: 1 2 0 2;
     }
-    #actions-bar > Button {
+
+    #cli-box {
+        height: auto;
+        width: 100%;
+        background: #0b0f14;
+        border: round #30363d;
+        border-title-color: #8b949e;
+        padding: 0 2;
+        margin: 0 0 1 0;
+        color: #79c0ff;
+    }
+
+    #status-banner {
+        height: auto;
+        width: 100%;
+        padding: 0 1;
+        margin-bottom: 1;
+        color: #3fb950;
+        text-style: bold;
+    }
+
+    #status-banner.warn {
+        color: #e3b341;
+    }
+
+    #status-banner.error {
+        color: #ff7b72;
+    }
+
+    #actions-dock {
+        height: auto;
+        width: 100%;
+        align-horizontal: center;
+        padding-bottom: 1;
+    }
+
+    #actions-dock > Button {
         margin: 0 1;
+        min-width: 16;
     }
     """
 
     BINDINGS = [
         Binding("ctrl+s", "save_config", "Save .env", show=True),
-        Binding("ctrl+u", "save_and_launch", "Save & Launch Colab", show=True),
-        Binding("ctrl+r", "reset_profile", "Reset to Profile", show=True),
+        Binding("ctrl+u", "save_and_launch", "Save & Launch", show=True),
+        Binding("ctrl+f", "auto_fix", "Auto-Fix Safe", show=True),
+        Binding("ctrl+r", "reset_profile", "Reset", show=True),
         Binding("q", "quit_app", "Quit", show=True),
     ]
 
@@ -197,257 +385,481 @@ class Qwen4ConfigApp(App[str | None]):
         super().__init__()
         self.env_path = env_path
         self._suppress_events = False
-        self.cfg = colab_config.resolve_config(env_path=self.env_path)
+        self.cfg, self._startup_warning = colab_config.resolve_config_safe(env_path=self.env_path)
+        self._last_gpu_target = _cfg_to_gpu_target(self.cfg)
+        env_raw = colab_config.load_env_file(self.env_path)
+        self._workspace_dir = env_raw.get("WORKSPACE_DIR", str(ROOT_DIR))
+        self._is_launch_safe = True
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=False)
         with ScrollableContainer(id="root-scroll"):
-            with Horizontal(id="main-columns"):
-                with Vertical(classes="pane", id="left-pane"):
-                    yield Static("1. Hardware & Quantization", classes="section-title")
-                    yield Label("Colab Profile Preset", classes="field-label")
-                    yield Select(_profile_options(), value=self.cfg.profile, id="sel-profile", allow_blank=False)
+            with Horizontal(id="preset-strip"):
+                yield Button("Free T4 · 16G", id="preset-t4")
+                yield Button("★ Pro L4 · 24G", id="preset-l4")
+                yield Button("Pro A100 · 40G", id="preset-a100-40")
+                yield Button("Ultra A100 · 80G", id="preset-a100-80")
+                yield Button("H100 · 80G FP8", id="preset-h100")
 
-                    yield Label("Colab GPU Accelerator", classes="field-label")
-                    yield Select(_gpu_options(), value=self.cfg.gpu, id="sel-gpu", allow_blank=False)
+            with Horizontal(id="dashboard-strip"):
+                vram_card = Vertical(classes="dash-card", id="vram-card")
+                vram_card.border_title = "VRAM & Hardware Guard"
+                with vram_card:
+                    yield Static("", id="vram-headline")
+                    yield ProgressBar(total=100, show_eta=False, id="vram-bar")
+                    yield Static("", id="vram-detail")
+                    yield Static("", id="vram-warning")
 
-                    with Horizontal(classes="inline-row"):
-                        yield Label("High-RAM Machine Shape (--high-mem)")
-                        yield Switch(value=self.cfg.high_mem, id="sw-high-mem")
+                speed_card = Vertical(classes="dash-card", id="speed-card")
+                speed_card.border_title = "Performance & Context"
+                with speed_card:
+                    yield Static("", id="speed-headline")
+                    yield Static("", id="speed-meta")
+                    yield Static(f"Workspace: {self._workspace_dir}", id="workspace-meta")
 
-                    yield Label("Unsloth Qwen 4 Quantization", classes="field-label")
-                    yield Select(_quant_options(), value=self.cfg.quant, id="sel-quant", allow_blank=False)
+            with Horizontal(id="config-columns"):
+                left = Vertical(classes="cfg-card", id="left-pane")
+                left.border_title = "1. Hardware, Model & Memory"
+                with left:
+                    yield Label("Colab GPU Tier", classes="field-label")
+                    yield Select(
+                        GPU_TARGET_OPTIONS,
+                        value=_cfg_to_gpu_target(self.cfg),
+                        id="sel-gpu-target",
+                        allow_blank=False,
+                    )
 
-                    yield Label("Context Window (ctx_size)", classes="field-label")
-                    ctx_val = self.cfg.ctx_size if any(v == self.cfg.ctx_size for _, v in CTX_OPTIONS) else 65536
-                    yield Select(CTX_OPTIONS, value=ctx_val, id="sel-ctx", allow_blank=False)
+                    yield Label("Unsloth Qwen 4 Quantization (GGUF)", classes="field-label")
+                    yield Select(
+                        _quant_options(),
+                        value=_nearest_option(self.cfg.quant, _quant_options()),
+                        id="sel-quant",
+                        allow_blank=False,
+                    )
 
-                    yield Label("Parallel Worker Slots", classes="field-label")
-                    par_val = self.cfg.parallel if any(v == self.cfg.parallel for _, v in PARALLEL_OPTIONS) else 2
-                    yield Select(PARALLEL_OPTIONS, value=par_val, id="sel-parallel", allow_blank=False)
+                    yield Label("Unified Context Window (ctx_size)", classes="field-label")
+                    yield Select(
+                        CTX_OPTIONS,
+                        value=_nearest_option(self.cfg.ctx_size, CTX_OPTIONS),
+                        id="sel-ctx",
+                        allow_blank=False,
+                    )
 
-                    yield Label("Engram Table Loading (lazy_mode)", classes="field-label")
-                    yield Select(LAZY_OPTIONS, value=self.cfg.lazy_mode, id="sel-lazy", allow_blank=False)
+                    with Horizontal(classes="two-col"):
+                        with Vertical(classes="two-col-item"):
+                            yield Label("Parallel Slots", classes="field-label")
+                            yield Select(
+                                PARALLEL_OPTIONS,
+                                value=_nearest_option(self.cfg.parallel, PARALLEL_OPTIONS),
+                                id="sel-parallel",
+                                allow_blank=False,
+                            )
+                        with Vertical(classes="two-col-item"):
+                            yield Label("KV Cache Quant", classes="field-label")
+                            yield Select(
+                                KV_OPTIONS,
+                                value=_nearest_option(self.cfg.cache_kv, KV_OPTIONS),
+                                id="sel-kv",
+                                allow_blank=False,
+                            )
 
-                    yield Label("KV Cache Quantization", classes="field-label")
-                    yield Select(KV_OPTIONS, value=self.cfg.cache_kv, id="sel-kv", allow_blank=False)
+                    yield Label("Engram Table Mode (lazy_mode)", classes="field-label")
+                    yield Select(
+                        LAZY_OPTIONS,
+                        value=_nearest_option(self.cfg.lazy_mode, LAZY_OPTIONS),
+                        id="sel-lazy",
+                        allow_blank=False,
+                    )
 
-                with Vertical(classes="pane", id="right-pane"):
-                    yield Static("2. Speed, Reasoning & Sampling", classes="section-title")
-
-                    with Horizontal(classes="inline-row"):
-                        yield Label("Built-in MTP Speculative Decoding (~1.5x tok/s)")
+                right = Vertical(classes="cfg-card", id="right-pane")
+                right.border_title = "2. Speed, Reasoning & Engine"
+                with right:
+                    with Horizontal(classes="switch-row"):
+                        yield Label("Built-in MTP Speculative Decoding (~1.7x tok/s)")
                         yield Switch(value=self.cfg.enable_mtp, id="sw-mtp")
 
-                    yield Label("MTP Draft Tokens per Step", classes="field-label")
-                    draft_val = self.cfg.mtp_draft_max if self.cfg.mtp_draft_max in (2, 3, 4) else 3
-                    yield Select(MTP_DRAFT_OPTIONS, value=draft_val, id="sel-draft-max", allow_blank=False)
+                    with Horizontal(classes="two-col"):
+                        with Vertical(classes="two-col-item"):
+                            yield Label("MTP Draft Tokens", classes="field-label")
+                            yield Select(
+                                MTP_DRAFT_OPTIONS,
+                                value=_nearest_option(self.cfg.mtp_draft_max, MTP_DRAFT_OPTIONS),
+                                id="sel-draft-max",
+                                allow_blank=False,
+                            )
+                        with Vertical(classes="two-col-item"):
+                            yield Label("Reasoning Effort", classes="field-label")
+                            yield Select(
+                                REASONING_OPTIONS,
+                                value=_nearest_option(self.cfg.reasoning_effort, REASONING_OPTIONS),
+                                id="sel-reasoning",
+                                allow_blank=False,
+                            )
 
-                    yield Label("Qwen 4 Worker Reasoning Effort", classes="field-label")
-                    yield Select(REASONING_OPTIONS, value=self.cfg.reasoning_effort, id="sel-reasoning", allow_blank=False)
-
-                    with Horizontal(classes="inline-row"):
-                        yield Label("Use vLLM FP8 Engine (A100 80GB / H100 only)")
+                    with Horizontal(classes="switch-row"):
+                        yield Label("Use vLLM FP8 Engine (80GB GPU only)", id="lbl-vllm")
                         yield Switch(value=self.cfg.use_vllm, id="sw-vllm")
 
-                    with Horizontal(classes="small-input-row"):
-                        with Vertical(classes="small-input-col"):
+                    with Horizontal(classes="two-col"):
+                        with Vertical(classes="two-col-item"):
                             yield Label("Batch Size", classes="field-label")
-                            yield Input(value=str(self.cfg.batch_size), id="in-batch")
-                        with Vertical(classes="small-input-col"):
-                            yield Label("uBatch Size", classes="field-label")
-                            yield Input(value=str(self.cfg.ubatch_size), id="in-ubatch")
+                            yield Select(
+                                BATCH_OPTIONS,
+                                value=_nearest_option(self.cfg.batch_size, BATCH_OPTIONS),
+                                id="sel-batch",
+                                allow_blank=False,
+                            )
+                        with Vertical(classes="two-col-item"):
+                            yield Label("uBatch Size (<= batch)", classes="field-label")
+                            yield Select(
+                                UBATCH_OPTIONS,
+                                value=_nearest_option(self.cfg.ubatch_size, UBATCH_OPTIONS),
+                                id="sel-ubatch",
+                                allow_blank=False,
+                            )
 
-                    with Horizontal(classes="small-input-row"):
-                        with Vertical(classes="small-input-col"):
+                    with Horizontal(classes="two-col"):
+                        with Vertical(classes="two-col-item"):
                             yield Label("Temperature", classes="field-label")
-                            yield Input(value=str(self.cfg.temp), id="in-temp")
-                        with Vertical(classes="small-input-col"):
+                            yield Select(
+                                TEMP_OPTIONS,
+                                value=_nearest_float_str(self.cfg.temp, TEMP_OPTIONS),
+                                id="sel-temp",
+                                allow_blank=False,
+                            )
+                        with Vertical(classes="two-col-item"):
                             yield Label("Presence Penalty", classes="field-label")
-                            yield Input(value=str(self.cfg.presence_penalty), id="in-pp")
+                            yield Select(
+                                PENALTY_OPTIONS,
+                                value=_nearest_float_str(self.cfg.presence_penalty, PENALTY_OPTIONS),
+                                id="sel-pp",
+                                allow_blank=False,
+                            )
 
-                    yield Label("Colab Session Name", classes="field-label")
-                    yield Input(value=self.cfg.session, id="in-session")
+                    yield Label("Colab Session Name (letters, digits, - and _)", classes="field-label")
+                    yield Input(
+                        value=self.cfg.session,
+                        placeholder="qwen4-worker",
+                        restrict=r"[A-Za-z0-9_-]*",
+                        max_length=40,
+                        id="in-session",
+                    )
 
-                    with Container(id="telemetry-box"):
-                        yield Static("Live VRAM Budget & Speed Estimate", classes="section-title")
-                        yield Static("", id="vram-summary")
-                        yield ProgressBar(total=100, show_eta=False, id="vram-bar")
-                        yield Static("", id="speed-summary")
-                        yield Static("", id="cli-preview")
+        with Vertical(id="bottom-dock"):
+            cli_box = Static("", id="cli-box")
+            cli_box.border_title = "Equivalent One-Line CLI Command"
+            yield cli_box
 
-            yield Static(f"Editing: {self.env_path}", id="status-line")
-            with Horizontal(id="actions-bar"):
-                yield Button("Save (.env) [Ctrl+S]", variant="primary", id="btn-save")
-                yield Button("Save & Launch Colab [Ctrl+U]", variant="success", id="btn-launch")
-                yield Button("Reset Profile [Ctrl+R]", variant="warning", id="btn-reset")
-                yield Button("Quit [Q]", variant="default", id="btn-quit")
+            yield Static("", id="status-banner")
+
+            with Horizontal(id="actions-dock"):
+                yield Button("Save .env [Ctrl+S]", variant="primary", id="btn-save")
+                yield Button("▶ Save & Launch Colab [Ctrl+U]", variant="success", id="btn-launch")
+                yield Button("Auto-Fix Safe [Ctrl+F]", variant="warning", id="btn-autofix")
+                yield Button("Reset [Ctrl+R]", variant="default", id="btn-reset")
+                yield Button("Quit [Q]", variant="error", id="btn-quit")
         yield Footer()
 
     def on_mount(self) -> None:
-        self._refresh_telemetry()
+        self._sync_widget_constraints()
+        self._refresh_dashboard()
+        if self._startup_warning:
+            self._set_banner(self._startup_warning, level="warn")
+            self.notify(self._startup_warning, severity="warning", timeout=6)
+        else:
+            self._set_banner(f"✓ Ready · Editing {self.env_path}", level="ok")
 
-    def _apply_profile_defaults_to_widgets(self, profile_name: str) -> None:
-        fresh = colab_config.resolve_config(
-            cli_overrides={"profile": profile_name},
-            env_dict={"COLAB_PROFILE": profile_name},
-        )
+    def _set_banner(self, msg: str, *, level: str = "ok") -> None:
+        banner = self.query_one("#status-banner", Static)
+        banner.update(msg)
+        banner.set_class(level == "warn", "warn")
+        banner.set_class(level == "error", "error")
+
+    def _apply_cfg_to_widgets(self, cfg: colab_config.EffectiveColabConfig) -> None:
         self._suppress_events = True
+        self._last_gpu_target = _cfg_to_gpu_target(cfg)
         try:
-            self.query_one("#sel-gpu", Select).value = fresh.gpu
-            self.query_one("#sw-high-mem", Switch).value = fresh.high_mem
-            self.query_one("#sel-quant", Select).value = fresh.quant
-            if any(v == fresh.ctx_size for _, v in CTX_OPTIONS):
-                self.query_one("#sel-ctx", Select).value = fresh.ctx_size
-            if any(v == fresh.parallel for _, v in PARALLEL_OPTIONS):
-                self.query_one("#sel-parallel", Select).value = fresh.parallel
-            self.query_one("#sel-lazy", Select).value = fresh.lazy_mode
-            self.query_one("#sel-kv", Select).value = fresh.cache_kv
-            self.query_one("#sw-mtp", Switch).value = fresh.enable_mtp
-            self.query_one("#sel-draft-max", Select).value = fresh.mtp_draft_max
-            self.query_one("#sel-reasoning", Select).value = fresh.reasoning_effort
-            self.query_one("#sw-vllm", Switch).value = fresh.use_vllm
-            self.query_one("#in-batch", Input).value = str(fresh.batch_size)
-            self.query_one("#in-ubatch", Input).value = str(fresh.ubatch_size)
-            self.query_one("#in-temp", Input).value = str(fresh.temp)
-            self.query_one("#in-pp", Input).value = str(fresh.presence_penalty)
-            self.cfg = fresh
+            self.query_one("#sel-gpu-target", Select).value = self._last_gpu_target
+            self.query_one("#sel-quant", Select).value = _nearest_option(cfg.quant, _quant_options())
+            self.query_one("#sel-ctx", Select).value = _nearest_option(cfg.ctx_size, CTX_OPTIONS)
+            self.query_one("#sel-parallel", Select).value = _nearest_option(cfg.parallel, PARALLEL_OPTIONS)
+            self.query_one("#sel-kv", Select).value = _nearest_option(cfg.cache_kv, KV_OPTIONS)
+            self.query_one("#sel-lazy", Select).value = _nearest_option(cfg.lazy_mode, LAZY_OPTIONS)
+            self.query_one("#sw-mtp", Switch).value = bool(cfg.enable_mtp)
+            self.query_one("#sel-draft-max", Select).value = _nearest_option(cfg.mtp_draft_max, MTP_DRAFT_OPTIONS)
+            self.query_one("#sel-reasoning", Select).value = _nearest_option(cfg.reasoning_effort, REASONING_OPTIONS)
+            self.query_one("#sw-vllm", Switch).value = bool(cfg.use_vllm)
+            self.query_one("#sel-batch", Select).value = _nearest_option(cfg.batch_size, BATCH_OPTIONS)
+            self.query_one("#sel-ubatch", Select).value = _nearest_option(cfg.ubatch_size, UBATCH_OPTIONS)
+            self.query_one("#sel-temp", Select).value = _nearest_float_str(cfg.temp, TEMP_OPTIONS)
+            self.query_one("#sel-pp", Select).value = _nearest_float_str(cfg.presence_penalty, PENALTY_OPTIONS)
+            self.query_one("#in-session", Input).value = cfg.session
+            self.cfg = cfg
         finally:
             self._suppress_events = False
-        self._refresh_telemetry()
+        self._sync_widget_constraints()
+        self._refresh_dashboard()
 
-    def _collect_config_from_widgets(self) -> tuple[colab_config.EffectiveColabConfig | None, str]:
+    def _apply_preset(self, gpu_target: str, *, use_vllm: bool = False) -> None:
+        gpu, high_mem, profile = GPU_TARGET_META[gpu_target]
+        overrides: dict[str, Any] = {
+            "profile": profile,
+            "gpu": gpu,
+            "high_mem": high_mem,
+            "use_vllm": use_vllm,
+        }
+        fresh = colab_config.resolve_config(
+            cli_overrides=overrides,
+            env_dict={"COLAB_PROFILE": profile},
+        )
+        fresh.session = self._sanitized_session()
+        self._apply_cfg_to_widgets(fresh)
+        label = f"{gpu_target} ({'vLLM FP8' if use_vllm else fresh.quant})"
+        self._set_banner(f"✓ Preset applied: {label}. Press Ctrl+S to save or Ctrl+U to launch.", level="ok")
+        self.notify(f"Loaded preset: {label}", timeout=3)
+
+    def _sanitized_session(self) -> str:
+        raw = self.query_one("#in-session", Input).value.strip()
+        clean = re.sub(r"[^A-Za-z0-9_-]+", "-", raw).strip("-")
+        return clean or "qwen4-worker"
+
+    def _sync_widget_constraints(self) -> None:
+        """Disable physically impossible controls so users cannot break the configuration."""
+        gpu_target = str(self.query_one("#sel-gpu-target", Select).value)
+        gpu, high_mem, profile = GPU_TARGET_META.get(gpu_target, ("L4", False, "pro-l4-24gb"))
+        vllm_allowed = colab_config.gpu_supports_vllm_fp8(gpu, high_mem, profile)
+
+        sw_vllm = self.query_one("#sw-vllm", Switch)
+        lbl_vllm = self.query_one("#lbl-vllm", Label)
+        self._suppress_events = True
         try:
-            profile = str(self.query_one("#sel-profile", Select).value)
-            gpu = str(self.query_one("#sel-gpu", Select).value)
-            high_mem = bool(self.query_one("#sw-high-mem", Switch).value)
-            quant = str(self.query_one("#sel-quant", Select).value)
-            ctx_size = int(self.query_one("#sel-ctx", Select).value)
-            parallel = int(self.query_one("#sel-parallel", Select).value)
-            lazy_mode = str(self.query_one("#sel-lazy", Select).value)
-            cache_kv = str(self.query_one("#sel-kv", Select).value)
-            enable_mtp = bool(self.query_one("#sw-mtp", Switch).value)
-            mtp_draft_max = int(self.query_one("#sel-draft-max", Select).value)
-            reasoning_effort = str(self.query_one("#sel-reasoning", Select).value)
-            use_vllm = bool(self.query_one("#sw-vllm", Switch).value)
-            batch_size = int(self.query_one("#in-batch", Input).value.strip())
-            ubatch_size = int(self.query_one("#in-ubatch", Input).value.strip())
-            temp = float(self.query_one("#in-temp", Input).value.strip())
-            presence_penalty = float(self.query_one("#in-pp", Input).value.strip())
-            session = self.query_one("#in-session", Input).value.strip() or "qwen4-worker"
+            if not vllm_allowed:
+                sw_vllm.value = False
+                sw_vllm.disabled = True
+                lbl_vllm.update(f"Use vLLM FP8 Engine (locked — needs 80GB, not {gpu_target})")
+            else:
+                sw_vllm.disabled = False
+                lbl_vllm.update("Use vLLM FP8 Engine (available on 80GB GPU)")
 
-            eff = colab_config.resolve_config(
-                cli_overrides={
-                    "profile": profile,
-                    "gpu": gpu,
-                    "high_mem": high_mem,
-                    "quant": quant,
-                    "ctx_size": ctx_size,
-                    "parallel": parallel,
-                    "batch_size": batch_size,
-                    "ubatch_size": ubatch_size,
-                    "lazy_mode": lazy_mode,
-                    "cache_kv": cache_kv,
-                    "enable_mtp": enable_mtp,
-                    "mtp_draft_max": mtp_draft_max,
-                    "reasoning_effort": reasoning_effort,
-                    "temp": temp,
-                    "presence_penalty": presence_penalty,
-                    "use_vllm": use_vllm,
-                    "session": session,
-                },
-                env_path=self.env_path,
-            )
-            return eff, ""
-        except Exception as exc:
-            return None, str(exc)
+            # Enforce ubatch_size <= batch_size automatically
+            batch_val = int(self.query_one("#sel-batch", Select).value)
+            ubatch_sel = self.query_one("#sel-ubatch", Select)
+            if int(ubatch_sel.value) > batch_val:
+                ubatch_sel.value = _nearest_option(min(batch_val, 512), UBATCH_OPTIONS)
 
-    def _set_status(self, message: str, *, is_error: bool = False) -> None:
-        st = self.query_one("#status-line", Static)
-        st.update(message)
-        st.set_class(is_error, "error")
+            use_vllm = bool(sw_vllm.value)
+            mtp_on = bool(self.query_one("#sw-mtp", Switch).value)
 
-    def _refresh_telemetry(self) -> None:
-        eff, err = self._collect_config_from_widgets()
-        box = self.query_one("#telemetry-box", Container)
-        if err or eff is None:
-            box.set_class(True, "oom")
-            box.set_class(False, "tight")
-            self.query_one("#vram-summary", Static).update(f"Invalid value: {err}")
-            self.query_one("#speed-summary", Static).update("")
-            self.query_one("#cli-preview", Static).update("")
-            return
+            # Grey out GGUF-only controls when vLLM FP8 is enabled
+            self.query_one("#sel-quant", Select).disabled = use_vllm
+            self.query_one("#sel-lazy", Select).disabled = use_vllm
+            self.query_one("#sel-kv", Select).disabled = use_vllm
+            self.query_one("#sel-batch", Select).disabled = use_vllm
+            self.query_one("#sel-ubatch", Select).disabled = use_vllm
+            self.query_one("#sw-mtp", Switch).disabled = use_vllm
+            self.query_one("#sel-draft-max", Select).disabled = use_vllm or (not mtp_on)
+        finally:
+            self._suppress_events = False
 
-        self.cfg = eff
-        est = colab_config.estimate_vram_and_speed(eff)
+        # Highlight active preset pill button
+        active_id = {
+            ("T4", False): "preset-t4",
+            ("L4", False): "preset-l4",
+            ("A100-40GB", False): "preset-a100-40",
+            ("A100-80GB", False): "preset-a100-80",
+            ("H100", True): "preset-h100",
+        }.get((gpu_target, bool(sw_vllm.value)), "")
+        for bid in ("preset-t4", "preset-l4", "preset-a100-40", "preset-a100-80", "preset-h100"):
+            self.query_one(f"#{bid}", Button).set_class(bid == active_id, "preset-active")
+
+    def _collect_config(self) -> colab_config.EffectiveColabConfig:
+        gpu_target = str(self.query_one("#sel-gpu-target", Select).value)
+        gpu, high_mem, profile = GPU_TARGET_META.get(gpu_target, ("L4", False, "pro-l4-24gb"))
+        batch_size = int(self.query_one("#sel-batch", Select).value)
+        ubatch_size = min(batch_size, int(self.query_one("#sel-ubatch", Select).value))
+        use_vllm = bool(self.query_one("#sw-vllm", Switch).value) and colab_config.gpu_supports_vllm_fp8(
+            gpu, high_mem, profile
+        )
+
+        return colab_config.resolve_config(
+            cli_overrides={
+                "profile": profile,
+                "gpu": gpu,
+                "high_mem": high_mem,
+                "quant": str(self.query_one("#sel-quant", Select).value),
+                "ctx_size": int(self.query_one("#sel-ctx", Select).value),
+                "parallel": int(self.query_one("#sel-parallel", Select).value),
+                "batch_size": batch_size,
+                "ubatch_size": ubatch_size,
+                "lazy_mode": str(self.query_one("#sel-lazy", Select).value),
+                "cache_kv": str(self.query_one("#sel-kv", Select).value),
+                "enable_mtp": bool(self.query_one("#sw-mtp", Switch).value),
+                "mtp_draft_max": int(self.query_one("#sel-draft-max", Select).value),
+                "reasoning_effort": str(self.query_one("#sel-reasoning", Select).value),
+                "temp": float(str(self.query_one("#sel-temp", Select).value)),
+                "presence_penalty": float(str(self.query_one("#sel-pp", Select).value)),
+                "use_vllm": use_vllm,
+                "session": self._sanitized_session(),
+            },
+            env_path=self.env_path,
+        )
+
+    def _refresh_dashboard(self) -> None:
+        self.cfg = self._collect_config()
+        est = colab_config.estimate_vram_and_speed(self.cfg)
         pct = min(100.0, max(0.0, (est["estimated_vram_gb"] / max(1.0, est["usable_vram_gb"])) * 100.0))
 
-        box.set_class(est["status"] == "TIGHT", "tight")
-        box.set_class(est["status"] == "OOM_RISK", "oom")
+        has_oom = est["status"] == "OOM_RISK"
+        has_ram_warn = bool(est["ram_warning"])
+        self._is_launch_safe = not (has_oom or has_ram_warn)
+
+        vram_card = self.query_one("#vram-card", Vertical)
+        vram_card.set_class(not has_oom and not has_ram_warn and est["status"] == "SAFE", "safe")
+        vram_card.set_class(not has_oom and (est["status"] == "TIGHT" or has_ram_warn), "tight")
+        vram_card.set_class(has_oom, "oom")
+
+        badge = {
+            "SAFE": "● SAFE",
+            "TIGHT": "▲ TIGHT",
+            "OOM_RISK": "✖ OOM BLOCKED",
+        }[est["status"]]
+        self.query_one("#vram-headline", Static).update(
+            f"{badge}  ·  {est['estimated_vram_gb']:.2f} / {est['usable_vram_gb']:.1f} GiB  "
+            f"({est['headroom_gb']:+.2f} GiB free)"
+        )
         self.query_one("#vram-bar", ProgressBar).update(progress=pct)
 
-        vram_line = (
-            f"GPU: {est['gpu_label']} | VRAM: {est['estimated_vram_gb']:.2f} / {est['usable_vram_gb']:.1f} GiB "
-            f"(headroom {est['headroom_gb']:+.2f} GiB — {est['status']})"
-        )
-        if est["ram_warning"]:
-            vram_line += f"\nWARNING: {est['ram_warning']}"
-        self.query_one("#vram-summary", Static).update(vram_line)
+        if self.cfg.use_vllm:
+            engram_txt = "vLLM FP8 (56.0 GB in VRAM)"
+        elif self.cfg.engram_in_vram:
+            engram_txt = "Engram in 80GB VRAM"
+        elif self.cfg.lazy_mode == "off":
+            engram_txt = "Engram pinned in Host RAM (load-mode=none)"
+        else:
+            engram_txt = "Engram streamed from SSD (lazy mmap)"
+        self.query_one("#vram-detail", Static).update(f"{est['gpu_label']}  ·  {engram_txt}")
 
-        speed_line = (
-            f"Est. Decode: {est['est_tps_range']} | MTP: {'ON' if eff.enable_mtp else 'OFF'} | "
-            f"Reasoning: {eff.reasoning_effort} | Slots: {eff.parallel}"
-        )
-        self.query_one("#speed-summary", Static).update(speed_line)
-        self.query_one("#cli-preview", Static).update(f"CLI: {colab_config.build_cli_preview(eff)}")
+        warn_lines: list[str] = []
+        if has_oom:
+            warn_lines.append("VRAM OOM RISK — Press [Ctrl+F] Auto-Fix before launching!")
+        if has_ram_warn:
+            warn_lines.append(f"RAM RISK: {est['ram_warning']} — Press [Ctrl+F] Auto-Fix!")
+        self.query_one("#vram-warning", Static).update("\n".join(warn_lines))
 
-    @on(Select.Changed, "#sel-profile")
-    def _on_profile_changed(self, event: Select.Changed) -> None:
+        engine_name = "vLLM FP8" if self.cfg.use_vllm else f"llama-server · {self.cfg.quant}"
+        mtp_badge = "N/A" if self.cfg.use_vllm else (f"ON ({self.cfg.mtp_draft_max})" if self.cfg.enable_mtp else "OFF")
+        ctx_k = self.cfg.ctx_size // 1024
+        self.query_one("#speed-headline", Static).update(f"Est. Speed: {est['est_tps_range']}  ·  {ctx_k}K Unified KV")
+        self.query_one("#speed-meta", Static).update(
+            f"Engine: {engine_name}\n"
+            f"MTP: {mtp_badge}  ·  Reasoning: {self.cfg.reasoning_effort.upper()}  ·  Slots: {self.cfg.parallel}"
+        )
+
+        self.query_one("#cli-box", Static).update(f"$ {colab_config.build_cli_preview(self.cfg)}")
+
+        # Hard launch guard: disable Launch button if OOM or RAM hazard detected
+        btn_launch = self.query_one("#btn-launch", Button)
+        btn_launch.disabled = not self._is_launch_safe
+        btn_autofix = self.query_one("#btn-autofix", Button)
+        btn_autofix.variant = "error" if not self._is_launch_safe else "warning"
+
+    @on(Button.Pressed, "#preset-t4")
+    def _p_t4(self) -> None:
+        self._apply_preset("T4")
+
+    @on(Button.Pressed, "#preset-l4")
+    def _p_l4(self) -> None:
+        self._apply_preset("L4")
+
+    @on(Button.Pressed, "#preset-a100-40")
+    def _p_a100_40(self) -> None:
+        self._apply_preset("A100-40GB")
+
+    @on(Button.Pressed, "#preset-a100-80")
+    def _p_a100_80(self) -> None:
+        self._apply_preset("A100-80GB")
+
+    @on(Button.Pressed, "#preset-h100")
+    def _p_h100(self) -> None:
+        self._apply_preset("H100", use_vllm=True)
+
+    @on(Select.Changed, "#sel-gpu-target")
+    def _on_gpu_changed(self, event: Select.Changed) -> None:
         if self._suppress_events or event.value is Select.BLANK:
             return
-        self._apply_profile_defaults_to_widgets(str(event.value))
-        self._set_status(f"Loaded defaults for profile '{event.value}'. Press Ctrl+S to save.")
+        new_target = str(event.value)
+        if new_target == self._last_gpu_target:
+            return
+        # Switching GPU automatically applies safe defaults for that GPU tier so users never hit OOM
+        self._apply_preset(new_target)
 
     @on(Select.Changed)
-    def _on_any_select_changed(self, event: Select.Changed) -> None:
-        if self._suppress_events or event.select.id == "sel-profile":
+    def _on_select_changed(self, event: Select.Changed) -> None:
+        if self._suppress_events or event.select.id == "sel-gpu-target":
             return
-        self._refresh_telemetry()
+        self._sync_widget_constraints()
+        self._refresh_dashboard()
 
     @on(Switch.Changed)
-    def _on_any_switch_changed(self, _event: Switch.Changed) -> None:
+    def _on_switch_changed(self, _event: Switch.Changed) -> None:
         if self._suppress_events:
             return
-        self._refresh_telemetry()
+        self._sync_widget_constraints()
+        self._refresh_dashboard()
 
-    @on(Input.Changed)
-    def _on_any_input_changed(self, _event: Input.Changed) -> None:
+    @on(Input.Changed, "#in-session")
+    def _on_session_changed(self, _event: Input.Changed) -> None:
         if self._suppress_events:
             return
-        self._refresh_telemetry()
+        self._refresh_dashboard()
 
-    def _save_to_env(self) -> bool:
-        eff, err = self._collect_config_from_widgets()
-        if err or eff is None:
-            self._set_status(f"Cannot save — fix invalid field: {err}", is_error=True)
+    def action_auto_fix(self) -> None:
+        fixed, fixes = colab_config.auto_fix_config(self._collect_config())
+        if not fixes:
+            self._set_banner("✓ Configuration is already safe for the selected GPU.", level="ok")
+            self.notify("Config is already optimal & safe!", timeout=3)
+            return
+        self._apply_cfg_to_widgets(fixed)
+        summary = "; ".join(fixes[:3])
+        self._set_banner(f"✓ Auto-Fixed: {summary}", level="ok")
+        self.notify(f"Auto-Fixed {len(fixes)} setting(s): {summary}", timeout=5)
+
+    def _save_to_env(self, *, require_safe: bool = False) -> bool:
+        self._refresh_dashboard()
+        if require_safe and not self._is_launch_safe:
+            msg = "Launch blocked: VRAM/RAM hazard detected. Press Ctrl+F (Auto-Fix) first!"
+            self._set_banner(f"✖ {msg}", level="error")
+            self.notify(msg, severity="error", timeout=5)
             return False
-        colab_config.upsert_env_vars(self.env_path, eff.to_env_overrides())
-        self.cfg = eff
-        self._set_status(f"Saved Colab config to {self.env_path} ({eff.profile} / {eff.quant} / ctx={eff.ctx_size}).")
+        if not self._is_launch_safe:
+            # Auto-heal cleanly if user tries to save an unsafe combination!
+            fixed, fixes = colab_config.auto_fix_config(self.cfg)
+            self._apply_cfg_to_widgets(fixed)
+            colab_config.upsert_env_vars(self.env_path, fixed.to_env_overrides())
+            note = f"Auto-repaired unsafe combo & saved safe config ({'; '.join(fixes[:2])})"
+            self._set_banner(f"✓ {note}", level="warn")
+            self.notify(note, severity="warning", timeout=5)
+            return True
+
+        colab_config.upsert_env_vars(self.env_path, self.cfg.to_env_overrides())
+        msg = f"Saved to {self.env_path} ({self.cfg.profile} · {self.cfg.quant} · {self.cfg.ctx_size // 1024}K)"
+        self._set_banner(f"✓ {msg}", level="ok")
+        self.notify(msg, timeout=3)
         return True
 
     def action_save_config(self) -> None:
-        self._save_to_env()
+        self._save_to_env(require_safe=False)
 
     def action_save_and_launch(self) -> None:
-        if self._save_to_env():
+        if self._save_to_env(require_safe=True):
             self.exit("launch")
 
     def action_reset_profile(self) -> None:
-        profile = str(self.query_one("#sel-profile", Select).value)
+        gpu_target = str(self.query_one("#sel-gpu-target", Select).value)
+        _, _, profile = GPU_TARGET_META.get(gpu_target, ("L4", False, "pro-l4-24gb"))
         colab_config.reset_env_overrides(self.env_path, profile=profile)
-        self._apply_profile_defaults_to_widgets(profile)
-        self._set_status(f"Reset {self.env_path} overrides to clean '{profile}' defaults.")
+        self._apply_preset(gpu_target)
+        self._set_banner(f"✓ Reset {self.env_path} overrides to clean '{profile}' defaults.", level="ok")
 
     def action_quit_app(self) -> None:
         self.exit(None)
@@ -460,6 +872,10 @@ class Qwen4ConfigApp(App[str | None]):
     def _btn_launch(self) -> None:
         self.action_save_and_launch()
 
+    @on(Button.Pressed, "#btn-autofix")
+    def _btn_autofix(self) -> None:
+        self.action_auto_fix()
+
     @on(Button.Pressed, "#btn-reset")
     def _btn_reset(self) -> None:
         self.action_reset_profile()
@@ -470,7 +886,7 @@ class Qwen4ConfigApp(App[str | None]):
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Launch interactive Colab Qwen 4 Terminal UI")
+    parser = argparse.ArgumentParser(description="Launch Qwen 4 Colab Studio Terminal UI")
     parser.add_argument("--env-file", type=Path, default=colab_config.DEFAULT_ENV_PATH)
     args = parser.parse_args()
 
@@ -485,7 +901,7 @@ def main() -> int:
     app = Qwen4ConfigApp(env_path=args.env_file)
     result = app.run()
     if result == "launch":
-        print("\n[tui] Config saved! Launching Colab Qwen 4 server ...\n")
+        print("\n[tui] Config saved & verified safe! Launching Colab Qwen 4 server ...\n")
         os.execv(
             sys.executable,
             [sys.executable, str(SCRIPT_DIR / "colab_remote.py"), "--env-file", str(args.env_file), "up"],

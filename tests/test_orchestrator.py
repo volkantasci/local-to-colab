@@ -293,7 +293,7 @@ def test_vram_estimator_flags_oom_and_ram_warnings() -> None:
 async def test_colab_tui_interactive_save_and_reset(tmp_path: Path) -> None:
     import colab_config  # noqa: E402
     import colab_tui  # noqa: E402
-    from textual.widgets import Select, Static, Switch
+    from textual.widgets import Button, Select, Static, Switch
 
     env_file = tmp_path / ".env"
     env_file.write_text(
@@ -304,24 +304,40 @@ async def test_colab_tui_interactive_save_and_reset(tmp_path: Path) -> None:
     )
 
     app = colab_tui.Qwen4ConfigApp(env_path=env_file)
-    async with app.run_test(size=(120, 42)) as pilot:
+    async with app.run_test(size=(120, 44)) as pilot:
         await pilot.pause()
-        # Switch profile to free-t4-16gb -> widgets adopt T4 defaults
-        app.query_one("#sel-profile", Select).value = "free-t4-16gb"
+        # Click Free T4 preset -> widgets adopt T4 defaults & lock vLLM FP8
+        await pilot.click("#preset-t4")
         await pilot.pause()
-        assert app.query_one("#sel-gpu", Select).value == "T4"
+        assert app.query_one("#sel-gpu-target", Select).value == "T4"
         assert app.query_one("#sel-quant", Select).value == "UD-IQ2_XXS"
+        assert app.query_one("#sel-lazy", Select).value == "on"
+        assert app.query_one("#sw-vllm", Switch).disabled is True
 
-        # Switch back to pro-l4-24gb, customize ctx=98304, reasoning=high, toggle MTP off, and save
-        app.query_one("#sel-profile", Select).value = "pro-l4-24gb"
+        # Click Pro A100 40G preset -> adopts UD-Q6_K_XL & keeps vLLM locked
+        await pilot.click("#preset-a100-40")
+        await pilot.pause()
+        assert app.query_one("#sel-quant", Select).value == "UD-Q6_K_XL"
+        assert app.query_one("#sw-vllm", Switch).disabled is True
+
+        # Click H100 FP8 preset -> unlocks & enables vLLM FP8, greys out GGUF controls
+        await pilot.click("#preset-h100")
+        await pilot.pause()
+        assert app.query_one("#sw-vllm", Switch).disabled is False
+        assert app.query_one("#sw-vllm", Switch).value is True
+        assert app.query_one("#sel-quant", Select).disabled is True
+
+        # Click Pro L4 preset, customize ctx=98304, reasoning=high, toggle MTP off, and save
+        await pilot.click("#preset-l4")
         await pilot.pause()
         app.query_one("#sel-ctx", Select).value = 98304
         app.query_one("#sel-reasoning", Select).value = "high"
         app.query_one("#sw-mtp", Switch).value = False
         await pilot.pause()
 
-        vram_text = str(app.query_one("#vram-summary", Static).render())
+        vram_text = str(app.query_one("#vram-detail", Static).render())
         assert "NVIDIA L4" in vram_text
+        assert app.query_one("#btn-launch", Button).disabled is False
 
         await pilot.press("ctrl+s")
         await pilot.pause()
@@ -333,6 +349,71 @@ async def test_colab_tui_interactive_save_and_reset(tmp_path: Path) -> None:
         assert saved["COLAB_ENABLE_MTP"] == "0"
         assert saved["COLAB_API_KEY"] == "qwen4_tui_secret_key_987654"
         assert saved["WORKSPACE_DIR"] == "/tmp/demo"
+
+
+@pytest.mark.asyncio
+async def test_colab_tui_adversarial_unbreakable_guards(tmp_path: Path) -> None:
+    """Try every way to break the TUI: corrupted .env, OOM combos, RAM hazards, ubatch>batch, blank session."""
+    import colab_config  # noqa: E402
+    import colab_tui  # noqa: E402
+    from textual.widgets import Button, Input, Select
+
+    # 1. Start with a deliberately corrupted .env file -> must recover cleanly without crashing
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "COLAB_PROFILE=nonexistent-gpu\n"
+        "COLAB_QUANT=GARBAGE_QUANT\n"
+        "COLAB_CTX_SIZE=not_a_number\n"
+        "COLAB_API_KEY=qwen4_keep_secret_abc123456\n",
+        encoding="utf-8",
+    )
+
+    app = colab_tui.Qwen4ConfigApp(env_path=env_file)
+    async with app.run_test(size=(90, 34)) as pilot:
+        await pilot.pause()
+        assert app.cfg.profile == "pro-l4-24gb"
+
+        # 2. Try to force catastrophic OOM + RAM overflow on Free T4 (UD-Q8_K_XL + lazy=off + ubatch=1024)
+        await pilot.click("#preset-t4")
+        await pilot.pause()
+        app.query_one("#sel-quant", Select).value = "UD-Q8_K_XL"
+        app.query_one("#sel-lazy", Select).value = "off"
+        app.query_one("#sel-batch", Select).value = 512
+        app.query_one("#sel-ubatch", Select).value = 1024
+        await pilot.pause()
+
+        # ubatch must auto-clamp <= batch
+        assert int(app.query_one("#sel-ubatch", Select).value) <= int(app.query_one("#sel-batch", Select).value)
+        # Launch button MUST be blocked on OOM/RAM hazard
+        assert app.query_one("#btn-launch", Button).disabled is True
+        # Pressing Ctrl+U MUST NOT exit/launch when unsafe
+        await pilot.press("ctrl+u")
+        await pilot.pause()
+        assert app.is_running is True
+
+        # 3. Clear session name completely -> must never break or save blank
+        app.query_one("#in-session", Input).value = ""
+        await pilot.pause()
+
+        # 4. Ctrl+F Auto-Fix MUST repair everything into a SAFE T4 config and re-enable launch
+        await pilot.press("ctrl+f")
+        await pilot.pause()
+        assert app.query_one("#sel-quant", Select).value == "UD-IQ2_XXS"
+        assert app.query_one("#sel-lazy", Select).value == "on"
+        assert app.query_one("#btn-launch", Button).disabled is False
+
+        # 5. Break it again and press Ctrl+S -> Save MUST auto-repair before persisting to .env!
+        app.query_one("#sel-quant", Select).value = "UD-Q8_K_XL"
+        await pilot.pause()
+        assert app.query_one("#btn-launch", Button).disabled is True
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+
+        saved = colab_config.load_env_file(env_file)
+        assert saved["COLAB_QUANT"] == "UD-IQ2_XXS"
+        assert saved["COLAB_LAZY_MODE"] == "on"
+        assert saved["COLAB_SESSION"] == "qwen4-worker"
+        assert saved["COLAB_API_KEY"] == "qwen4_keep_secret_abc123456"
 
 
 def test_get_session_hardware_parses_gpu_and_shape(monkeypatch: pytest.MonkeyPatch) -> None:

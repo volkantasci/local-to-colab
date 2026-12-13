@@ -403,6 +403,140 @@ def estimate_vram_and_speed(cfg: EffectiveColabConfig) -> dict[str, Any]:
     }
 
 
+def resolve_config_safe(
+    *,
+    cli_overrides: dict[str, Any] | None = None,
+    env_path: Path = DEFAULT_ENV_PATH,
+    profiles_path: Path = DEFAULT_PROFILES_PATH,
+) -> tuple[EffectiveColabConfig, str]:
+    """Resolve config without ever crashing on a corrupted .env; returns (config, warning_message)."""
+    try:
+        return resolve_config(cli_overrides=cli_overrides, env_path=env_path, profiles_path=profiles_path), ""
+    except Exception as exc:
+        fallback = resolve_config(
+            cli_overrides={"profile": "pro-l4-24gb"},
+            env_dict={"COLAB_PROFILE": "pro-l4-24gb"},
+            profiles_path=profiles_path,
+        )
+        return fallback, f"Recovered from invalid .env setting ({exc}); loaded safe pro-l4-24gb defaults."
+
+
+def gpu_supports_vllm_fp8(gpu: str, high_mem: bool, profile: str = "") -> bool:
+    """vLLM Qwen4-35B-A3B-FP8 (56 GB) strictly requires an 80GB GPU (A100 80GB or H100)."""
+    g = gpu.upper()
+    return g == "H100" or (g == "A100" and (high_mem or profile == "ultra-a100-80gb"))
+
+
+def auto_fix_config(cfg: EffectiveColabConfig) -> tuple[EffectiveColabConfig, list[str]]:
+    """
+    Repair any unsafe/conflicting combination (OOM VRAM, host RAM overflow, unsupported vLLM,
+    ubatch > batch, or oversized quant for the selected GPU) into a verified SAFE config.
+    Returns (fixed_cfg, list_of_human_readable_fixes).
+    """
+    fixes: list[str] = []
+    gpu = cfg.gpu.upper()
+    high_mem = cfg.high_mem
+    profile = cfg.profile
+    use_vllm = cfg.use_vllm
+    quant = cfg.quant
+    ctx_size = cfg.ctx_size
+    parallel = cfg.parallel
+    batch_size = cfg.batch_size
+    ubatch_size = cfg.ubatch_size
+    lazy_mode = cfg.lazy_mode
+    cache_kv = cfg.cache_kv
+    enable_mtp = cfg.enable_mtp
+    mtp_draft_max = cfg.mtp_draft_max
+    reasoning_effort = cfg.reasoning_effort
+    session = re.sub(r"[^A-Za-z0-9_-]+", "-", (cfg.session or "").strip()).strip("-") or "qwen4-worker"
+
+    if use_vllm and not gpu_supports_vllm_fp8(gpu, high_mem, profile):
+        use_vllm = False
+        fixes.append(f"Disabled vLLM FP8 (requires A100 80GB or H100, not {gpu})")
+
+    if ubatch_size > batch_size:
+        ubatch_size = min(batch_size, 512)
+        fixes.append(f"Reduced ubatch_size to {ubatch_size} (must be <= batch_size)")
+
+    if gpu == "T4":
+        if lazy_mode != "on":
+            lazy_mode = "on"
+            fixes.append("Set lazy_mode=on (Free T4 has 12.7 GB host RAM)")
+        if ubatch_size > 512:
+            ubatch_size = 512
+            fixes.append("Set ubatch_size=512 for T4 VRAM safety")
+        if batch_size > 1024:
+            batch_size = 1024
+            fixes.append("Set batch_size=1024 for T4 VRAM safety")
+        if parallel > 1:
+            parallel = 1
+            fixes.append("Set parallel=1 for T4 16GB")
+        if quant not in ("UD-IQ2_XXS", "UD-IQ2_XS"):
+            quant = "UD-IQ2_XXS"
+            fixes.append("Switched quant to UD-IQ2_XXS (fits T4 16GB)")
+        if ctx_size > 32768:
+            ctx_size = 32768
+            fixes.append("Capped ctx_size to 32768 for T4 16GB")
+    elif gpu in ("L4", "G4"):
+        if ubatch_size > 512:
+            ubatch_size = 512
+            fixes.append("Set ubatch_size=512 (keeps MTP + 131K safe on L4 24GB)")
+        if QUANT_CATALOG.get(quant, {}).get("weights_gb", 99) > 19.2:
+            quant = "UD-IQ4_XS"
+            fixes.append("Switched quant to UD-IQ4_XS (optimal fit for L4 24GB)")
+        if ctx_size > 131072:
+            ctx_size = 131072
+            fixes.append("Capped ctx_size to 131072 for L4 24GB")
+        if parallel > 2:
+            parallel = 2
+            fixes.append("Capped parallel slots to 2 for L4 24GB")
+    elif gpu == "A100" and not high_mem and profile != "ultra-a100-80gb":
+        if QUANT_CATALOG.get(quant, {}).get("weights_gb", 99) > 29.0:
+            quant = "UD-Q6_K_XL"
+            fixes.append("Switched quant to UD-Q6_K_XL (optimal fit for A100 40GB)")
+        if ctx_size > 196608:
+            ctx_size = 131072
+            fixes.append("Set ctx_size=131072 for A100 40GB")
+
+    rebuilt = resolve_config(
+        cli_overrides={
+            "profile": profile,
+            "gpu": gpu,
+            "high_mem": high_mem,
+            "quant": quant,
+            "ctx_size": ctx_size,
+            "parallel": parallel,
+            "batch_size": batch_size,
+            "ubatch_size": ubatch_size,
+            "lazy_mode": lazy_mode,
+            "cache_kv": cache_kv,
+            "enable_mtp": enable_mtp,
+            "mtp_draft_max": mtp_draft_max,
+            "reasoning_effort": reasoning_effort,
+            "temp": cfg.temp,
+            "top_p": cfg.top_p,
+            "top_k": cfg.top_k,
+            "presence_penalty": cfg.presence_penalty,
+            "use_vllm": use_vllm,
+            "session": session,
+        },
+        env_dict={},
+    )
+    # Final safety pass: if still OOM_RISK, drop ubatch / ctx / kv until safe
+    est = estimate_vram_and_speed(rebuilt)
+    if est["status"] == "OOM_RISK" and not rebuilt.use_vllm:
+        rebuilt.ubatch_size = 256
+        rebuilt.cache_kv = "q4_0"
+        rebuilt.ctx_size = min(rebuilt.ctx_size, 65536)
+        fixes.append("Applied emergency VRAM compaction (ubatch=256, kv=q4_0, ctx<=64K)")
+        est = estimate_vram_and_speed(rebuilt)
+        if est["status"] == "OOM_RISK" and rebuilt.enable_mtp:
+            rebuilt.enable_mtp = False
+            fixes.append("Disabled MTP to fit tight VRAM ceiling")
+
+    return rebuilt, fixes
+
+
 def build_cli_preview(cfg: EffectiveColabConfig) -> str:
     """Build a crisp, runnable `qwen4-worker up ...` CLI command representing this config."""
     parts = ["qwen4-worker", "up", "--profile", cfg.profile]
