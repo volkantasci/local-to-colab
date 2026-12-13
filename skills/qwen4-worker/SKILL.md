@@ -37,23 +37,29 @@ qwen4-worker up --here
 Every prompt, work order, acceptance criterion, and revision order sent to `qwen4-worker dispatch` or `qwen4-worker parallel` **MUST be written in clear, precise, unambiguous English** — even if the user converses with you in another language.
 
 Always include:
-1. **Objective** (exact deliverable)
-2. **Target Scope & Files** (exact relative paths + out-of-scope boundaries; for broad audits, explicitly exclude generated/bulky files such as `.ipynb`, `uv.lock`, `package-lock.json`, `node_modules/`, and binaries to keep context fast and compact)
-3. **Detailed Specification** (signatures, types, error handling, edge cases)
-4. **Verification & Acceptance Criteria** (exact test command and expected assertions)
+1. **Objective** (exact deliverable — avoid anchoring the Worker with assumed answers; ask open verification questions)
+2. **Target Scope & Files** (exact relative paths + out-of-scope boundaries; pass `--read-only` for pure reviews; exclude generated/bulky files such as `.ipynb`, `uv.lock`, `package-lock.json`, `node_modules/`, and binaries)
+3. **Atomic Checklist (`C1.`, `C2.`, `C3.`) & Specification** (signatures, types, error handling, edge cases)
+4. **Verification & Acceptance Criteria** (exact test command; Worker follows `docs/WORKER_RULES.md`, two-strike stop rule, and ends with `REPORT COMPLETE`)
 
-## 3. Dispatching a Single Task
+## 3. Dispatching & Watching Live
 
 ```bash
 qwen4-worker dispatch \
   --task-name "implement-feature" \
   --test-cmd "pytest -q" \
-  --task "Create module.py implementing ... with full type hints and unit tests in test_module.py, then run pytest -q to confirm all tests pass."
+  --task "C1. Create module.py implementing ... C2. Add pytest tests in test_module.py and run pytest -q."
+
+# For strict read-only codebase audits (flags any accidental file edit):
+qwen4-worker dispatch --read-only --task-name "audit-arch" --task "..."
+
+# Watch Qwen 4 live in another terminal (read-only; Ctrl+C stops watch only):
+qwen4-worker watch --all
 ```
 
 - Use `--task-file path/to/work_order.en.md` for long structured work orders.
 - Pass `--auto-attach` to automatically attach the current git repo root if not yet mounted.
-- Audit bundles are always saved under `/home/volkan/Projects/dev/local-to-colab/audit_logs/<run_id>/` (never polluting the target project).
+- Audit bundles (`audit_report.md`, `changes.diff`, `transcript.jsonl`, `test_output.txt`) and the cumulative run table (`audit_logs/INDEX.md`) are saved under `/home/volkan/Projects/dev/local-to-colab/audit_logs/`.
 
 ## 4. Dispatching Multiple Parallel Workers
 
@@ -69,15 +75,16 @@ qwen4-worker parallel --spec /tmp/batch.yaml --max-workers 2 --worktrees
 
 After auditing and merging worktree branches, clean up with `qwen4-worker clean-worktrees`.
 
-## 5. Mandatory Supervisor Final Audit Gate
+## 5. Mandatory Supervisor Final Audit Gate (`docs/CHECK.md` & `docs/RUBRIC.md`)
 
-**NEVER blindly accept Worker output.** After every `dispatch` or `parallel` run:
-1. Read `audit_report.md` (status, exit code, changed files, latency, token usage).
-2. Read `changes.diff` line-by-line (verify logic, scope boundaries, no secrets/artifacts).
-3. Read `test_output.txt` (verify every acceptance test passed).
-4. **Decision:**
+**NEVER blindly accept Worker output. Scripts—not models—produce every number.** After every `dispatch` or `parallel` run:
+1. Read `audit_report.md` (script-measured status, `REPORT COMPLETE` marker, `tests_before -> tests_after`, forbidden-file check, read-only violation check, tool call count, cache hit %, latency).
+2. Read `changes.diff` line-by-line and verify Worker claims against code & `transcript.jsonl` (`TRUSTED` / `TRUSTED WITH NOTES` / `NOT TRUSTED`).
+3. Read `test_output.txt` (verify every acceptance test passed and zero tests were deleted/skipped).
+4. *(For major code tasks)* Write `audit_logs/<run_id>/score.json` following `docs/RUBRIC.md` and run `qwen4-worker score <run_id>` to generate `evaluation.md` and update `audit_logs/INDEX.md`.
+5. **Decision:**
    - **ACCEPT:** Report verified changes and test evidence concisely to the user.
-   - **REVISE:** Issue a targeted English revision order via `qwen4-worker dispatch --revision-of <run_id> ...`.
+   - **REVISE:** Issue a targeted, unanchored English revision order via `qwen4-worker dispatch --revision-of <run_id> ...`.
 
 ## 6. Cost Safety (Colab Compute Units)
 

@@ -96,20 +96,17 @@ python3 ./scripts/dispatch.py \
 
 ---
 
-## 5. Mandatory Supervisor Final Audit Gate
+## 5. Mandatory Supervisor Final Audit Gate (`docs/CHECK.md` & `docs/RUBRIC.md`)
 
-**NEVER blindly accept Worker output.** After every `dispatch.py` run, inspect the generated audit bundle under `audit_logs/<run_id>/`:
+**NEVER blindly accept Worker output. Scripts—not models—produce every number.** After every `dispatch.py` run, inspect the generated audit bundle under `audit_logs/<run_id>/` (and the cumulative run table at `audit_logs/INDEX.md`):
 
-1. Read `audit_logs/<run_id>/audit_report.md` (status, exit code, changed files, latency, token usage).
-2. Read `audit_logs/<run_id>/changes.diff` line-by-line (covers both tracked `git diff` and newly created files).
-3. Read `audit_logs/<run_id>/test_output.txt` (or run verification tests directly) to confirm all acceptance criteria pass.
-4. Check for:
-   - Logic bugs, missing edge cases, or unintended edits outside requested scope
-   - Leaked secrets, hardcoded tokens, or stray debug artifacts
-   - Clean host file ownership (rootless `--userns=keep-id` preserves host UID/GID)
-5. **Gate Decision:**
+1. Read `audit_logs/<run_id>/audit_report.md` (measured exit code, `REPORT COMPLETE` status, `tests_before -> tests_after` anti-shrinking check, forbidden-file check, read-only check, tool calls, cache hit %, latency).
+2. Read `audit_logs/<run_id>/changes.diff` line-by-line and spot-check `transcript.jsonl` via `qwen4-worker watch --run <run_id> --all --no-follow`.
+3. Read `audit_logs/<run_id>/test_output.txt` to confirm all acceptance tests passed and zero tests were deleted or skipped.
+4. *(Optional for major tasks)* Write `audit_logs/<run_id>/score.json` following `docs/RUBRIC.md` and run `qwen4-worker score <run_id>` to validate findings against measured checks and generate `evaluation.md`.
+5. **Gate Decision (`TRUSTED` / `TRUSTED WITH NOTES` / `NOT TRUSTED`):**
    - **ACCEPT:** Report verified changes and test evidence concisely to the user.
-   - **REVISE:** Issue a targeted, concrete English revision order via `dispatch.py --revision-of <run_id>` detailing the exact defects to fix.
+   - **REVISE:** Issue a targeted, unanchored English revision order via `dispatch.py --revision-of <run_id>` detailing the exact defects to fix.
 
 ---
 

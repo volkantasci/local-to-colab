@@ -1,4 +1,4 @@
-.PHONY: help check-env build up down restart status health shell logs smoke-test dispatch rebuild-notebook colab-up colab-status colab-logs colab-down colab-tui colab-config test install-global
+.PHONY: help check-env build up down restart status health shell logs smoke-test dispatch rebuild-notebook colab-up colab-status colab-logs colab-down colab-tui colab-config test install-global watch index
 
 WORKER := ./scripts/worker.sh
 PYTHON := $(if $(wildcard .venv/bin/python),.venv/bin/python,python3)
@@ -21,6 +21,8 @@ help:
 	@echo "  make colab-down         Stop & release the remote Colab GPU VM"
 	@echo "  make colab-tui          Launch interactive Terminal UI for Colab Qwen 4 config"
 	@echo "  make colab-config       Show effective Colab config & VRAM estimate table"
+	@echo "  make watch              Watch live Qwen 4 worker transcript (read-only)"
+	@echo "  make index              Rebuild audit_logs/INDEX.md run dashboard"
 	@echo "  make install-global     Install global qwen4-worker CLI & agy/claude/opencode skills"
 	@echo "  make smoke-test         Run Phase 4 auth, SSE streaming & tool-calling tests"
 	@echo "  make rebuild-notebook   Regenerate colab/qwen4_colab_server.ipynb from source"
@@ -73,6 +75,12 @@ colab-tui:
 
 colab-config:
 	@$(PYTHON) ./scripts/colab_remote.py config show
+
+watch:
+	@$(PYTHON) ./scripts/watch.py --all
+
+index:
+	@$(PYTHON) ./scripts/index_runs.py
 
 install-global:
 	@./scripts/install_global.sh

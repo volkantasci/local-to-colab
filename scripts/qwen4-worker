@@ -259,6 +259,9 @@ Commands (run from ANY project directory):
   status                  Show attached workspace, Podman worker, and Colab sessions
   health                  Check Podman worker + Colab Qwen 4 /health
   logs [--container]      Tail remote Colab logs (or local Podman logs with --container)
+  watch [--all] [--run]   Watch Qwen 4 worker live transcript (read-only; Ctrl+C stops watch only)
+  score <run_id>          Validate score.json against measured checks & generate evaluation.md
+  index                   Rebuild audit_logs/INDEX.md run history & token-offload summary
   ps                      List currently running worker tasks inside the Podman container
   shell                   Open interactive bash shell inside Podman worker at /workspace
   smoke-test              Run Phase 4 auth, SSE streaming & tool-calling smoke tests
@@ -281,6 +284,9 @@ case "${subcmd}" in
   status)          cmd_status "$@" ;;
   health)          cmd_health "$@" ;;
   logs)            cmd_logs "$@" ;;
+  watch)           exec "${PY}" "${ORCH_DIR}/scripts/watch.py" "$@" ;;
+  score)           exec "${PY}" "${ORCH_DIR}/scripts/score.py" "$@" ;;
+  index)           exec "${PY}" "${ORCH_DIR}/scripts/index_runs.py" "$@" ;;
   ps)              exec "${ORCH_DIR}/scripts/worker.sh" exec ps -eo pid,etime,pcpu,pmem,comm,args --sort=-pcpu ;;
   shell)           exec "${ORCH_DIR}/scripts/worker.sh" shell "$@" ;;
   smoke-test)      exec "${PY}" "${ORCH_DIR}/scripts/smoke_test.py" --env-file "${ENV_FILE}" "$@" ;;

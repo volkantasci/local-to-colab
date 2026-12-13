@@ -432,6 +432,130 @@ def test_get_session_hardware_parses_gpu_and_shape(monkeypatch: pytest.MonkeyPat
     assert shape == "Standard"
 
 
+def test_deterministic_checks_and_stream_json_parser(tmp_path: Path) -> None:
+    import watch  # noqa: E402
+
+    # Forbidden files guard (allows .env.example, catches .env & secrets)
+    bad = dispatch.detect_forbidden_files([".env", ".env.example", "keys/id.pem", "src/app.py", "audit_logs/x.json"])
+    assert bad == [".env", "audit_logs/x.json", "keys/id.pem"]
+
+    # Test declaration counter
+    tfile = tmp_path / "test_demo.py"
+    tfile.write_text("def test_one(): pass\nasync def test_two(): pass\n", encoding="utf-8")
+    assert dispatch.count_test_declarations(tmp_path) == 2
+
+    # Pytest & node:test summary parser
+    ps = dispatch.parse_test_summary("====== 28 passed, 1 skipped in 0.04s ======")
+    assert ps == {"parsed": True, "passed": 28, "failed": 0, "skipped": 1, "errors": 0}
+    ns = dispatch.parse_test_summary("# tests 12\n# pass 11\n# fail 1\n# skipped 0\n")
+    assert ns == {"parsed": True, "passed": 11, "failed": 1, "skipped": 0, "errors": 0}
+
+    # Report completeness marker
+    assert dispatch.detect_report_status("Summary done.\n**REPORT COMPLETE**\n") == "complete"
+    assert dispatch.detect_report_status("Cut short mid-sentence...") == "partial"
+
+    # stream-json NDJSON extraction & watch formatting
+    ndjson = [
+        '{"type":"system","subtype":"init","model":"qwen4-35b-a3b","cwd":"/workspace"}',
+        '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"a.py"}},{"type":"tool_use","name":"Edit","input":{"file_path":"a.py"}}]}}',
+        '{"type":"user","message":{"content":[{"type":"tool_result","is_error":true,"content":"file not found"}]}}',
+        '{"type":"result","subtype":"success","is_error":false,"duration_ms":4200,"num_turns":3,"result":"Done.\\nREPORT COMPLETE","usage":{"input_tokens":1000,"cache_read_input_tokens":9000,"output_tokens":450}}',
+    ]
+    tel = dispatch.extract_stream_telemetry(ndjson)
+    assert tel["tool_calls"] == 2
+    assert tel["tool_fails"] == 1
+    assert tel["cache_hit_pct"] == 90.0
+    assert tel["num_turns"] == 3
+
+    # Default watch hides Read, shows Edit and errors; --all shows Read too
+    default_lines = [ln for raw in ndjson for ln in watch.format_stream_event(raw, show_all=False)]
+    all_lines = [ln for raw in ndjson for ln in watch.format_stream_event(raw, show_all=True)]
+    assert any("EDIT" in l for l in default_lines)
+    assert not any("read " in l for l in default_lines)
+    assert any("read " in l for l in all_lines)
+    assert any("!ERR" in l for l in default_lines)
+
+
+def test_rubric_scorer_enforces_script_checks_and_builds_index(tmp_path: Path) -> None:
+    import json
+    import index_runs  # noqa: E402
+    import score  # noqa: E402
+
+    run_dir = tmp_path / "20261213T000000Z_demo_abcd"
+    run_dir.mkdir()
+
+    def _base_criteria() -> dict:
+        return {cid: {"pass": f"Verified {cid} with concrete test output."} for cid in score.CRITERIA_TO_DIM}
+
+    # 1. Valid clean run with 1 minor Implementer finding + 1 major Planner finding (Planner must NOT penalize Qwen)
+    report = {
+        "run_id": run_dir.name,
+        "mode": "code",
+        "status": "COMPLETED_PENDING_SUPERVISOR_AUDIT",
+        "changed_files": ["sandbox/a.py"],
+        "diff_stats": {"lines": 20, "added": 18, "removed": 0},
+        "checks": {
+            "repo_changed": True,
+            "read_only_violation": False,
+            "forbidden_files_touched": [],
+            "tests_before": 5,
+            "tests_after": 7,
+            "test_count_shrunk": False,
+            "test_summary": {"parsed": True, "passed": 7, "failed": 0, "skipped": 0, "errors": 0},
+            "report_status": "complete",
+        },
+        "worker": {
+            "latency_seconds": 42.5,
+            "num_turns": 4,
+            "tool_calls": 9,
+            "tool_fails": 0,
+            "usage": {"input_tokens": 2000, "cache_read_input_tokens": 18000, "output_tokens": 900},
+        },
+        "test_execution": {"ran": True, "exit_code": 0},
+    }
+    (run_dir / "audit_report.json").write_text(json.dumps(report), encoding="utf-8")
+
+    crit = _base_criteria()
+    crit["Q2"] = {
+        "findings": [
+            {"severity": "minor", "root_cause": "Implementer", "where": "sandbox/a.py:10", "what": "Duplicated helper expression", "fix": "Extract helper"},
+            {"severity": "major", "root_cause": "Planner", "where": "work_order.en.md", "what": "Ambiguous wording in brief", "fix": "Clarify spec"},
+        ]
+    }
+    score_json = {
+        "implementer": "qwen4-35b-a3b",
+        "evaluator": "supervisor",
+        "verdict": "TRUSTED",
+        "plan": [{"id": "C1", "item": "Implement parser", "importance": 3, "completion": 100, "evidence": "sandbox/a.py:1-20"}],
+        "criteria": crit,
+        "planner_assessment": "Clear checklist.",
+        "overall": "Solid implementation with one minor style issue.",
+        "limitations": "None.",
+    }
+    (run_dir / "score.json").write_text(json.dumps(score_json), encoding="utf-8")
+
+    res, eval_md = score.score_run(run_dir)
+    # Q2 has 1 minor Implementer finding -> Code Quality grade 3/4 (11.25/15) -> total 96.25/100!
+    assert res["total_score"] == 96.25
+    assert res["acceptance"] == "Accepted with Minor Fixes"
+    assert res["counted_defects"] == {"critical": 0, "major": 0, "minor": 1}
+    assert "96.25 / 100" in eval_md
+
+    # Write score_result.json and rebuild INDEX.md
+    (run_dir / "score_result.json").write_text(json.dumps(res), encoding="utf-8")
+    idx_path = index_runs.rebuild_index(tmp_path)
+    idx_text = idx_path.read_text(encoding="utf-8")
+    assert "96.2" in idx_text or "96.3" in idx_text
+    assert "7P/0F/0S" in idx_text
+
+    # 2. Negative check: score.py MUST refuse I2=pass when tests shrank or failed!
+    report["checks"]["test_count_shrunk"] = True
+    (run_dir / "audit_report.json").write_text(json.dumps(report), encoding="utf-8")
+    with pytest.raises(ValueError, match="I2 MUST record 'findings'"):
+        score.score_run(run_dir)
+
+
+
 
 
 

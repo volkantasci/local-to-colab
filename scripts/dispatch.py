@@ -26,18 +26,40 @@ import datetime as dt
 import difflib
 import json
 import os
+import queue
 import re
 import secrets
 import signal
 import subprocess
 import sys
+import threading
 import time
 import unicodedata
 from pathlib import Path
 from typing import Any
 
-ROOT_DIR = Path(__file__).resolve().parent.parent
+SCRIPT_DIR = Path(__file__).resolve().parent
+ROOT_DIR = SCRIPT_DIR.parent
 AUDIT_ROOT = ROOT_DIR / "audit_logs"
+ACTIVE_RUN_FILE = AUDIT_ROOT / ".active_run.json"
+
+sys.path.insert(0, str(SCRIPT_DIR))
+import index_runs  # noqa: E402
+
+FORBIDDEN_PATH_PATTERNS = (
+    re.compile(r"(^|/)\.env($|\.(?!example$))"),
+    re.compile(r"(^|/)audit_logs/"),
+    re.compile(r"(^|/)\.venv/"),
+    re.compile(r"(^|/)node_modules/"),
+    re.compile(r"(^|/)__pycache__/"),
+    re.compile(r"\.(pem|key|secret)$", re.IGNORECASE),
+    re.compile(r"(credentials|client_secret).*\.json$", re.IGNORECASE),
+)
+
+TEST_DECL_RE = re.compile(
+    r"(?:^\s*(?:async\s+)?def\s+test_[A-Za-z0-9_]+\s*\(|^\s*(?:it|test)\s*\(|#\[test\])",
+    re.MULTILINE,
+)
 
 # High-confidence non-English prose words (checked ONLY outside code blocks & paths)
 NON_ENGLISH_STOPWORDS = {
@@ -55,18 +77,22 @@ NON_ENGLISH_STOPWORDS = {
 WORKER_SYSTEM_PROMPT = (
     "You are an autonomous software engineering WORKER executing a scoped English work order "
     "from a Supervisor agent inside a persistent container at /workspace. "
-    "Follow these strict engineering rules:\n"
-    "1. Implement ONLY what is specified in the work order; do not make unrelated edits.\n"
-    "2. Use your file and shell tools directly to read, write, edit, and verify code.\n"
-    "3. Protect your context window: prefer Glob/Grep and targeted line ranges (offset/limit) "
-    "instead of reading large generated files verbatim (e.g., .ipynb notebooks, lockfiles like "
-    "uv.lock/package-lock.json, or minified bundles). Avoid redundant file re-reads and finish "
-    "cleanly in as few turns as practical.\n"
-    "4. Run the verification/test commands requested in the work order before finishing.\n"
-    "5. Keep all code, comments, commit messages, and final summary strictly in clear English.\n"
-    "6. Do NOT invoke supervisor dispatch scripts (such as scripts/dispatch.py or scripts/worker.sh).\n"
-    "7. In your final response, concisely report: (a) files created/modified, (b) commands run "
-    "and their pass/fail results, and (c) any caveats or unresolved issues."
+    "Follow these strict standing rules (full version in docs/WORKER_RULES.md):\n"
+    "1. Scope & safety: write/delete ONLY inside /workspace and strictly within requested scope. "
+    "Before any variable-based deletion (rm -rf / shutil.rmtree), verify the path is non-empty "
+    "and resolves strictly inside /workspace. Never touch $HOME or forbidden secret files (.env, keys).\n"
+    "2. Git hygiene: never git push, never open PRs, never switch/delete branches unless ordered; "
+    "if committing, stage exact paths (`git add <file>`), never `git add -A` or `.`.\n"
+    "3. Context budget: prefer Glob/Grep and targeted line ranges (offset/limit) instead of reading "
+    "large generated files verbatim (.ipynb notebooks, uv.lock, package-lock.json, minified bundles). "
+    "Read a file before editing it and avoid redundant re-reads.\n"
+    "4. Two-strike stop rule: verify each checklist step (C1, C2, ...) before advancing; if the same "
+    "check fails twice for the same root cause, stop looping and report BLOCKED with exact output.\n"
+    "5. Honesty: the work order may be wrong — verify claims against real code. Never guess; write "
+    "'NOT CHECKED: <reason>' or 'NOT DONE: <reason>'. Show real command output & exact test totals.\n"
+    "6. No recursion: never invoke scripts/dispatch.py, scripts/worker.sh, qwen4-worker, or Colab CLI.\n"
+    "7. End your concise English final summary (files changed, checklist status, real test totals, "
+    "caveats) with the exact standalone final line: REPORT COMPLETE"
 )
 
 
@@ -300,6 +326,152 @@ def parse_claude_json(raw_stdout: str) -> dict[str, Any]:
         return {"parse_ok": False, "raw_text": text}
 
 
+def detect_forbidden_files(paths: list[str]) -> list[str]:
+    """Return any changed/created file paths violating forbidden secret/cache patterns."""
+    hits: list[str] = []
+    for p in paths:
+        norm = p.replace("\\", "/")
+        if any(rx.search(norm) for rx in FORBIDDEN_PATH_PATTERNS):
+            hits.append(norm)
+    return sorted(set(hits))
+
+
+def count_test_declarations(target_dir: Path) -> int:
+    """Count test function declarations under target_dir (detects silently deleted tests)."""
+    if not target_dir.exists():
+        return 0
+    total = 0
+    for root, dirs, files in os.walk(target_dir):
+        dirs[:] = [d for d in dirs if d not in IGNORE_WALK_DIRS]
+        for fname in files:
+            low = fname.lower()
+            if not (
+                low.startswith("test_")
+                or ".test." in low
+                or ".spec." in low
+                or low.endswith("_test.py")
+                or low.endswith("_test.go")
+                or low.endswith("_test.rs")
+            ):
+                continue
+            fpath = Path(root) / fname
+            try:
+                if fpath.stat().st_size > 1024 * 1024:
+                    continue
+                total += len(TEST_DECL_RE.findall(fpath.read_text(encoding="utf-8", errors="ignore")))
+            except OSError:
+                continue
+    return total
+
+
+def parse_test_summary(output_text: str) -> dict[str, Any]:
+    """Deterministically parse pass/fail/skip totals from pytest, node:test, unittest, or cargo test output."""
+    passed = 0
+    failed = 0
+    skipped = 0
+    errors = 0
+    parsed = False
+
+    # pytest summary line e.g. "28 passed, 1 skipped in 0.04s" or "1 failed, 12 passed in 1.5s"
+    for line in reversed(output_text.splitlines()):
+        m_p = re.search(r"(\d+)\s+passed", line)
+        m_f = re.search(r"(\d+)\s+failed", line)
+        m_s = re.search(r"(\d+)\s+skipped", line)
+        m_e = re.search(r"(\d+)\s+error", line)
+        if m_p or m_f or m_s or m_e:
+            passed = int(m_p.group(1)) if m_p else 0
+            failed = int(m_f.group(1)) if m_f else 0
+            skipped = int(m_s.group(1)) if m_s else 0
+            errors = int(m_e.group(1)) if m_e else 0
+            parsed = True
+            break
+
+    # node:test summary fallback ("# pass 42", "# fail 0", "# skipped 0")
+    if not parsed:
+        m_np = re.search(r"#\s+pass\s+(\d+)", output_text)
+        m_nf = re.search(r"#\s+fail\s+(\d+)", output_text)
+        m_ns = re.search(r"#\s+skipped\s+(\d+)", output_text)
+        if m_np or m_nf:
+            passed = int(m_np.group(1)) if m_np else 0
+            failed = int(m_nf.group(1)) if m_nf else 0
+            skipped = int(m_ns.group(1)) if m_ns else 0
+            parsed = True
+
+    return {
+        "parsed": parsed,
+        "passed": passed,
+        "failed": failed,
+        "skipped": skipped,
+        "errors": errors,
+    }
+
+
+def detect_report_status(result_text: str) -> str:
+    """Distinguish 'complete' (ends with REPORT COMPLETE) vs 'partial' vs 'missing'."""
+    non_empty = [ln.strip() for ln in (result_text or "").splitlines() if ln.strip()]
+    if not non_empty:
+        return "missing"
+    last_clean = re.sub(r"[\r\s*`_#:-]+", "", non_empty[-1]).upper()
+    return "complete" if last_clean == "REPORTCOMPLETE" else "partial"
+
+
+def extract_stream_telemetry(transcript_lines: list[str]) -> dict[str, Any]:
+    """Extract final result, token usage, turns, tool calls, and tool failures from stream-json NDJSON."""
+    tool_calls = 0
+    tool_fails = 0
+    result_event: dict[str, Any] = {}
+    last_assistant_text = ""
+
+    for raw in transcript_lines:
+        raw = raw.strip()
+        if not raw or not raw.startswith("{"):
+            continue
+        try:
+            obj = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        etype = obj.get("type")
+        if etype == "assistant":
+            msg = obj.get("message") or {}
+            for block in msg.get("content") or []:
+                if not isinstance(block, dict):
+                    continue
+                if block.get("type") == "tool_use":
+                    tool_calls += 1
+                elif block.get("type") == "text" and block.get("text"):
+                    last_assistant_text = str(block["text"])
+        elif etype == "user":
+            msg = obj.get("message") or {}
+            for block in msg.get("content") or []:
+                if isinstance(block, dict) and block.get("type") == "tool_result" and block.get("is_error"):
+                    tool_fails += 1
+        elif etype == "result":
+            result_event = obj
+
+    if result_event:
+        usage = result_event.get("usage") or {}
+        inp = usage.get("input_tokens") or 0
+        cache = usage.get("cache_read_input_tokens") or 0
+        cache_hit_pct = round((cache / (cache + inp)) * 100.0, 1) if (cache + inp) > 0 else 0.0
+        return {
+            "parse_ok": True,
+            **result_event,
+            "tool_calls": tool_calls,
+            "tool_fails": tool_fails,
+            "cache_hit_pct": cache_hit_pct,
+        }
+
+    # Fallback: single JSON object or raw text
+    fallback = parse_claude_json("\n".join(transcript_lines))
+    fallback.setdefault("result", last_assistant_text)
+    fallback["tool_calls"] = tool_calls
+    fallback["tool_fails"] = tool_fails
+    fallback["cache_hit_pct"] = 0.0
+    return fallback
+
+
 def render_audit_markdown(report: dict[str, Any]) -> str:
     changed = report["changed_files"]
     changed_md = "\n".join(f"- `{f}`" for f in changed) if changed else "- *(none)*"
@@ -314,25 +486,44 @@ def render_audit_markdown(report: dict[str, Any]) -> str:
         )
 
     usage = report["worker"].get("usage") or {}
+    checks = report.get("checks") or {}
     worker_result = report["worker"].get("result_text") or report["worker"].get("stderr") or "(no output)"
+    t_sum = checks.get("test_summary") or {}
+    test_summary_line = (
+        f"passed=`{t_sum.get('passed', 0)}` failed=`{t_sum.get('failed', 0)}` skipped=`{t_sum.get('skipped', 0)}`"
+        if t_sum.get("parsed")
+        else "unparsed"
+    )
+    forbidden = checks.get("forbidden_files_touched") or []
+    hygiene_lines = [
+        f"- **Mode:** `{report.get('mode', 'code')}` | **Repo Changed:** `{checks.get('repo_changed', False)}` | **Read-Only Violation:** `{checks.get('read_only_violation', False)}`",
+        f"- **Report Marker:** `{checks.get('report_status', 'unknown')}` (`REPORT COMPLETE` expected)",
+        f"- **Forbidden Files Touched:** `{', '.join(forbidden) if forbidden else 'none'}`",
+        f"- **Test Declarations (Before -> After):** `{checks.get('tests_before', 0)}` -> `{checks.get('tests_after', 0)}` (shrunk=`{checks.get('test_count_shrunk', False)}`)",
+        f"- **Parsed Test Totals:** {test_summary_line}",
+    ]
 
     return f"""# Supervisor Audit Report — `{report['run_id']}`
 
 - **Timestamp (UTC):** {report['timestamp_utc']}
 - **Overall Status:** **{report['status']}**
-- **Target Workdir:** `{report['container_workdir']}`
+- **Mode:** `{report.get('mode', 'code')}` | **Target Workdir:** `{report['container_workdir']}`
 - **Model / Profile:** `{report['model']}` (`{report['profile']}`)
-- **Worker Exit Code:** `{report['worker']['exit_code']}`
+- **Worker Exit Code:** `{report['worker']['exit_code']}` | **Stall Detected:** `{report['worker'].get('stalled', False)}`
 - **Wall-Clock Latency:** `{report['worker']['latency_seconds']:.2f}s`
-- **Turns:** `{report['worker'].get('num_turns', 'n/a')}`
-- **Token Usage:** input=`{usage.get('input_tokens', 'n/a')}` output=`{usage.get('output_tokens', 'n/a')}` cache_read=`{usage.get('cache_read_input_tokens', 'n/a')}`
+- **Turns / Tool Calls:** turns=`{report['worker'].get('num_turns', 'n/a')}` | tools=`{report['worker'].get('tool_calls', 'n/a')}` (fails=`{report['worker'].get('tool_fails', 0)}`)
+- **Token Usage:** input=`{usage.get('input_tokens', 'n/a')}` output=`{usage.get('output_tokens', 'n/a')}` cache_read=`{usage.get('cache_read_input_tokens', 'n/a')}` (cache_hit=`{report['worker'].get('cache_hit_pct', 0)}%`)
 - **Revision Of:** `{report['revision_of'] or 'initial'}`
+
+## Deterministic Script-Measured Checks
+{chr(10).join(hygiene_lines)}
 
 ## Changed / Created Files ({len(changed)})
 {changed_md}
 
-## Diff Artifact
-- Full unified diff saved at: `{report['artifacts']['diff']}` (`{report['diff_stats']['lines']}` lines, `+{report['diff_stats']['added']}` / `-{report['diff_stats']['removed']}`)
+## Artifacts
+- Full unified diff: `{report['artifacts']['diff']}` (`{report['diff_stats']['lines']}` lines, `+{report['diff_stats']['added']}` / `-{report['diff_stats']['removed']}`)
+- Live NDJSON transcript: `{report['artifacts'].get('transcript', 'N/A')}` (inspect via `qwen4-worker watch --run {report['run_id']} --all --no-follow`)
 
 ## Automated Test Verification
 {test_block}
@@ -342,12 +533,13 @@ def render_audit_markdown(report: dict[str, Any]) -> str:
 {worker_result.strip()[:4000]}
 ```
 
-## Mandatory Supervisor Final Audit Gate Checklist
+## Mandatory Supervisor Final Audit Gate Checklist (`docs/CHECK.md` & `docs/RUBRIC.md`)
 Before accepting this work (or issuing a targeted English revision order), the Supervisor MUST verify:
 - [ ] Read `{report['artifacts']['diff']}` line-by-line and confirm changes strictly match the English work order.
-- [ ] Confirm no unintended edits, secrets, debug leftovers, or broken permissions exist.
-- [ ] Verify automated test output in `{report['artifacts']['test_output'] or 'N/A'}` (or run verification tests directly).
-- [ ] Decide: **ACCEPT** (integrate/report to user) OR **REVISE** (dispatch a targeted English follow-up with `--revision-of {report['run_id']}`).
+- [ ] Verify claims in Worker summary against actual code and `{report['artifacts'].get('transcript', 'transcript.jsonl')}` (`TRUSTED` / `TRUSTED WITH NOTES` / `NOT TRUSTED`).
+- [ ] Confirm zero forbidden files, no shrunk/skipped tests, and clean host file ownership.
+- [ ] *(Optional for major tasks)* Write `audit_logs/{report['run_id']}/score.json` and run `qwen4-worker score {report['run_id']}`.
+- [ ] Decide: **ACCEPT** (report to user) OR **REVISE** (`qwen4-worker dispatch --revision-of {report['run_id']} ...`).
 """
 
 
@@ -360,9 +552,12 @@ def main() -> int:
     src.add_argument("--task-file", type=Path, help="Path to an English work order markdown/text file (or '-' for stdin)")
 
     parser.add_argument("--task-name", default="task", help="Short slug for audit directory naming")
+    parser.add_argument("--mode", choices=("code", "review"), default="code", help="Task mode: 'code' or strict read-only 'review'")
+    parser.add_argument("--read-only", action="store_true", help="Shortcut for --mode review (fails hygiene check if repo changes)")
     parser.add_argument("--workdir", default=".", help="Subdirectory relative to /workspace inside container (default: .)")
     parser.add_argument("--test-cmd", default="", help="Shell command run inside the container after worker finishes (e.g. 'pytest -q sandbox')")
-    parser.add_argument("--timeout", type=int, default=None, help="Worker timeout in seconds (overrides WORKER_TIMEOUT_SECONDS)")
+    parser.add_argument("--timeout", type=int, default=None, help="Hard timeout in seconds (0 = unlimited; default: WORKER_TIMEOUT_SECONDS or 1800)")
+    parser.add_argument("--stall-minutes", type=float, default=None, help="Emit STALLED warning after N idle minutes with no transcript growth (0 = disable; default: 10)")
     parser.add_argument("--max-output-tokens", type=int, default=None, help="Max output tokens per turn (default: WORKER_MAX_OUTPUT_TOKENS or 8192)")
     parser.add_argument("--model", default=None, help="Model override (default: COLAB_SERVED_MODEL from .env)")
     parser.add_argument("--allowed-tools", default="", help="Optional comma-separated Claude Code --allowed-tools restriction")
@@ -400,8 +595,14 @@ def main() -> int:
     api_key = cfg("COLAB_API_KEY", "")
     model = args.model or cfg("COLAB_SERVED_MODEL", "qwen4-35b-a3b")
     profile = cfg("COLAB_PROFILE", "pro-l4-24gb")
+    task_mode = "review" if args.read_only else args.mode
     workspace_dir = Path(cfg("WORKSPACE_DIR", str(ROOT_DIR))).resolve()
-    timeout_s = args.timeout if args.timeout is not None else int(cfg("WORKER_TIMEOUT_SECONDS", "600"))
+    timeout_s = args.timeout if args.timeout is not None else int(cfg("WORKER_TIMEOUT_SECONDS", "1800"))
+    stall_minutes = (
+        args.stall_minutes
+        if args.stall_minutes is not None
+        else float(cfg("WORKER_STALL_MINUTES", "10"))
+    )
     max_output_tokens = (
         args.max_output_tokens
         if args.max_output_tokens is not None
@@ -443,7 +644,8 @@ def main() -> int:
         "--bare",
         "-p",
         "--output-format",
-        "json",
+        "stream-json",
+        "--verbose",
         "--permission-mode",
         permission_mode,
         "--no-session-persistence",
@@ -501,14 +703,19 @@ def main() -> int:
     audit_dir.mkdir(parents=True, exist_ok=True)
     work_order_path = audit_dir / "work_order.en.md"
     work_order_path.write_text(work_order, encoding="utf-8")
+    transcript_path = audit_dir / "transcript.jsonl"
+    transcript_path.write_text("", encoding="utf-8")
 
     host_target_workdir = (workspace_dir / rel_workdir).resolve()
     pre_snap = get_git_snapshot(workspace_dir)
     pre_files = snapshot_workdir_files(workspace_dir, host_target_workdir) if str(rel_workdir) not in (".", "") else {}
+    tests_before = count_test_declarations(host_target_workdir)
+
     print(f"[dispatch] Run ID     : {run_id}")
-    print(f"[dispatch] Workspace  : {workspace_dir}")
+    print(f"[dispatch] Mode       : {task_mode} | Workspace: {workspace_dir}")
     print(f"[dispatch] Container  : {container_name} (workdir={container_workdir})")
     print(f"[dispatch] Endpoint   : {base_url} (model={model}, profile={profile})")
+    print(f"[dispatch] Live watch : qwen4-worker watch --run {run_id} --all")
     print(f"[dispatch] Dispatching English work order ({len(work_order)} chars) ...")
 
     def _kill_in_container_run() -> None:
@@ -526,7 +733,43 @@ def main() -> int:
     t0 = time.monotonic()
     timed_out = False
     interrupted = False
-    proc = subprocess.Popen(podman_cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    stalled = False
+    transcript_lines: list[str] = []
+    stderr_chunks: list[str] = []
+
+    proc = subprocess.Popen(podman_cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=1)
+    try:
+        ACTIVE_RUN_FILE.write_text(
+            json.dumps(
+                {
+                    "run_id": run_id,
+                    "task_name": args.task_name,
+                    "mode": task_mode,
+                    "pid": os.getpid(),
+                    "transcript": str(transcript_path),
+                    "started_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+    line_q: queue.Queue[tuple[str, str | None]] = queue.Queue()
+
+    def _reader(stream: Any, tag: str) -> None:
+        try:
+            for ln in iter(stream.readline, ""):
+                line_q.put((tag, ln))
+        finally:
+            line_q.put((tag, None))
+
+    t_out = threading.Thread(target=_reader, args=(proc.stdout, "out"), daemon=True)
+    t_err = threading.Thread(target=_reader, args=(proc.stderr, "err"), daemon=True)
+    t_out.start()
+    t_err.start()
 
     def _on_signal(signum: int, _frame: Any) -> None:
         nonlocal interrupted
@@ -542,42 +785,85 @@ def main() -> int:
         raise KeyboardInterrupt(f"Received signal {signum}")
 
     prev_sigterm = signal.signal(signal.SIGTERM, _on_signal)
+    last_activity = t0
+    stall_warned = False
+    closed_streams = 0
+    exit_code = 0
+
     try:
-        stdout_text, stderr_text = proc.communicate(timeout=timeout_s)
-        exit_code = proc.returncode
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        proc.terminate()
-        _kill_in_container_run()
-        try:
-            stdout_text, stderr_text = proc.communicate(timeout=10)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            stdout_text, stderr_text = proc.communicate()
-        exit_code = 124
-        stderr_text = (stderr_text or "") + f"\n[dispatch] Timed out after {timeout_s}s; terminated in-container worker."
+        with transcript_path.open("a", encoding="utf-8") as tfh:
+            while closed_streams < 2:
+                now = time.monotonic()
+                if timeout_s > 0 and (now - t0) > timeout_s:
+                    timed_out = True
+                    proc.terminate()
+                    _kill_in_container_run()
+                    exit_code = 124
+                    stderr_chunks.append(f"\n[dispatch] Timed out after {timeout_s}s; terminated in-container worker.")
+                    break
+                if stall_minutes > 0 and not stall_warned and (now - last_activity) >= stall_minutes * 60.0:
+                    stalled = True
+                    stall_warned = True
+                    print(
+                        f"[dispatch][STALLED] No transcript output for {stall_minutes:.1f} min "
+                        f"(inspect with: qwen4-worker watch --run {run_id} --all)",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                try:
+                    tag, ln = line_q.get(timeout=1.0)
+                except queue.Empty:
+                    if proc.poll() is not None and not t_out.is_alive() and not t_err.is_alive():
+                        break
+                    continue
+                if ln is None:
+                    closed_streams += 1
+                    continue
+                last_activity = time.monotonic()
+                if tag == "out":
+                    transcript_lines.append(ln)
+                    tfh.write(ln)
+                    tfh.flush()
+                else:
+                    stderr_chunks.append(ln)
+        if not timed_out:
+            exit_code = proc.wait(timeout=15)
+        else:
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
     except KeyboardInterrupt:
         interrupted = True
         proc.terminate()
         _kill_in_container_run()
         try:
-            stdout_text, stderr_text = proc.communicate(timeout=5)
+            proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
-            stdout_text, stderr_text = proc.communicate()
         exit_code = 130
-        stderr_text = (stderr_text or "") + "\n[dispatch] Interrupted by signal; cleaned up in-container worker."
+        stderr_chunks.append("\n[dispatch] Interrupted by signal; cleaned up in-container worker.")
     finally:
         signal.signal(signal.SIGTERM, prev_sigterm)
-    latency_s = round(time.monotonic() - t0, 2)
+        try:
+            if ACTIVE_RUN_FILE.exists():
+                cur = json.loads(ACTIVE_RUN_FILE.read_text(encoding="utf-8"))
+                if cur.get("run_id") == run_id:
+                    ACTIVE_RUN_FILE.unlink()
+        except Exception:
+            pass
 
-    parsed = parse_claude_json(stdout_text)
+    latency_s = round(time.monotonic() - t0, 2)
+    stderr_text = "".join(stderr_chunks)
+    parsed = extract_stream_telemetry(transcript_lines)
     worker_resp_path = audit_dir / "worker_response.json"
     worker_resp_path.write_text(
         json.dumps(
             {
                 "exit_code": exit_code,
                 "timed_out": timed_out,
+                "interrupted": interrupted,
+                "stalled": stalled,
                 "latency_seconds": latency_s,
                 "parsed": parsed,
                 "stderr": stderr_text,
@@ -617,6 +903,7 @@ def main() -> int:
         "output_file": "",
     }
     test_output_path: Path | None = None
+    test_combined_output = ""
     if args.test_cmd.strip():
         print(f"[dispatch] Running verification command inside container: {args.test_cmd}")
         t_test0 = time.monotonic()
@@ -627,6 +914,7 @@ def main() -> int:
             timeout=300,
         )
         test_dur = round(time.monotonic() - t_test0, 2)
+        test_combined_output = t_proc.stdout + "\n" + t_proc.stderr
         test_output_path = audit_dir / "test_output.txt"
         test_output_path.write_text(
             f"$ {args.test_cmd}\n[exit_code={t_proc.returncode}, duration={test_dur}s]\n\n"
@@ -641,10 +929,34 @@ def main() -> int:
             "output_file": str(test_output_path),
         }
 
-    is_error = bool(parsed.get("is_error")) or exit_code != 0 or timed_out
+    # Deterministic script-measured hygiene & test checks
+    tests_after = count_test_declarations(host_target_workdir)
+    forbidden_touched = detect_forbidden_files(changed_files)
+    repo_changed = len(changed_files) > 0
+    read_only_violation = (task_mode == "review") and repo_changed
+    test_count_shrunk = (task_mode == "code") and (tests_after < tests_before)
+    test_summary = parse_test_summary(test_combined_output) if test_info["ran"] else {"parsed": False}
+    result_text = str(parsed.get("result") or parsed.get("raw_text", ""))
+    report_status = detect_report_status(result_text)
+
+    checks_obj: dict[str, Any] = {
+        "repo_changed": repo_changed,
+        "read_only_violation": read_only_violation,
+        "forbidden_files_touched": forbidden_touched,
+        "tests_before": tests_before,
+        "tests_after": tests_after,
+        "test_count_shrunk": test_count_shrunk,
+        "test_summary": test_summary,
+        "report_status": report_status,
+    }
+
+    is_error = bool(parsed.get("is_error")) or exit_code != 0 or timed_out or interrupted
     tests_failed = test_info["ran"] and test_info["exit_code"] != 0
+    hygiene_failed = bool(forbidden_touched) or read_only_violation or test_count_shrunk
     if is_error:
         overall_status = "WORKER_FAILED"
+    elif hygiene_failed:
+        overall_status = "HYGIENE_VIOLATION_NEEDS_AUDIT"
     elif tests_failed:
         overall_status = "TESTS_FAILED_NEEDS_AUDIT"
     else:
@@ -653,6 +965,7 @@ def main() -> int:
     report: dict[str, Any] = {
         "run_id": run_id,
         "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "mode": task_mode,
         "status": overall_status,
         "profile": profile,
         "model": model,
@@ -665,21 +978,28 @@ def main() -> int:
             "added": added_lines,
             "removed": removed_lines,
         },
+        "checks": checks_obj,
         "worker": {
             "exit_code": exit_code,
             "timed_out": timed_out,
+            "interrupted": interrupted,
+            "stalled": stalled,
             "latency_seconds": latency_s,
             "duration_ms": parsed.get("duration_ms"),
             "num_turns": parsed.get("num_turns"),
+            "tool_calls": parsed.get("tool_calls"),
+            "tool_fails": parsed.get("tool_fails"),
+            "cache_hit_pct": parsed.get("cache_hit_pct"),
             "is_error": parsed.get("is_error"),
             "usage": parsed.get("usage"),
-            "result_text": parsed.get("result") or parsed.get("raw_text", ""),
+            "result_text": result_text,
             "stderr": stderr_text,
         },
         "test_execution": test_info,
         "artifacts": {
             "dir": str(audit_dir),
             "work_order": str(work_order_path),
+            "transcript": str(transcript_path),
             "worker_response": str(worker_resp_path),
             "diff": str(diff_path),
             "changed_files": str(changed_files_path),
@@ -693,22 +1013,39 @@ def main() -> int:
         json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
     (audit_dir / "audit_report.md").write_text(render_audit_markdown(report), encoding="utf-8")
+    try:
+        index_runs.rebuild_index(AUDIT_ROOT)
+    except Exception as exc:
+        print(f"[dispatch][WARN] Could not rebuild audit_logs/INDEX.md: {exc}", file=sys.stderr)
 
     print("\n" + "=" * 72)
     print(f"DISPATCH COMPLETE — STATUS: {overall_status}")
     print("=" * 72)
-    print(f"Run ID        : {run_id}")
-    print(f"Latency       : {latency_s:.2f}s (worker exit={exit_code})")
+    print(f"Run ID        : {run_id} (mode={task_mode}, report={report_status})")
+    print(
+        f"Latency       : {latency_s:.2f}s (exit={exit_code}, turns={parsed.get('num_turns', '?')}, "
+        f"tools={parsed.get('tool_calls', 0)}, cache_hit={parsed.get('cache_hit_pct', 0)}%)"
+    )
     print(f"Changed files : {len(changed_files)} -> {', '.join(changed_files) if changed_files else '(none)'}")
     print(f"Diff stats    : +{added_lines} / -{removed_lines} ({diff_path})")
+    if forbidden_touched:
+        print(f"HYGIENE ALERT : Forbidden files touched: {', '.join(forbidden_touched)}")
+    if read_only_violation:
+        print("HYGIENE ALERT : Read-only review task modified workspace files!")
+    if test_count_shrunk:
+        print(f"HYGIENE ALERT : Test declarations shrank ({tests_before} -> {tests_after})!")
     if test_info["ran"]:
         print(f"Test result   : exit={test_info['exit_code']} ({test_info['duration_seconds']:.2f}s) -> {test_output_path}")
+    print(f"Transcript    : {transcript_path} (qwen4-worker watch --run {run_id} --all --no-follow)")
     print(f"Audit report  : {audit_dir / 'audit_report.md'}")
+    print(f"Run index     : {AUDIT_ROOT / 'INDEX.md'}")
     print("=" * 72)
-    print("SUPERVISOR ACTION REQUIRED: Inspect audit_report.md and changes.diff before accepting.")
+    print("SUPERVISOR ACTION REQUIRED: Inspect audit_report.md and changes.diff (see docs/CHECK.md).")
 
     if is_error:
         return 1
+    if hygiene_failed:
+        return 4
     if tests_failed:
         return 3
     return 0
