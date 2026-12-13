@@ -38,7 +38,7 @@ Every prompt, work order, acceptance criterion, and revision order sent to `qwen
 
 Always include:
 1. **Objective** (exact deliverable)
-2. **Target Scope & Files** (exact relative paths + out-of-scope boundaries)
+2. **Target Scope & Files** (exact relative paths + out-of-scope boundaries; for broad audits, explicitly exclude generated/bulky files such as `.ipynb`, `uv.lock`, `package-lock.json`, `node_modules/`, and binaries to keep context fast and compact)
 3. **Detailed Specification** (signatures, types, error handling, edge cases)
 4. **Verification & Acceptance Criteria** (exact test command and expected assertions)
 

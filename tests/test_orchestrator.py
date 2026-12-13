@@ -155,8 +155,50 @@ def test_speed_optimizations_in_profiles_and_llama_cmd() -> None:
     assert "--batch-size" in cmd and "2048" in cmd
     assert "--ubatch-size" in cmd and "512" in cmd
     assert "--load-mode" in cmd and "none" in cmd
+    assert "--kv-unified" in cmd
     assert "--chat-template-kwargs" in cmd
     assert '{"reasoning_effort": "low"}' in cmd
+
+
+def test_auth_proxy_self_heal_prunes_old_tool_results_on_overflow() -> None:
+    os.environ["PROXY_API_KEY"] = "qwen4_test_secret_key_1234567890"
+    try:
+        import auth_compat_proxy  # type: ignore
+
+        importlib.reload(auth_compat_proxy)
+    except ModuleNotFoundError:
+        pytest.skip("fastapi/httpx not installed")
+
+    err_bytes = b'{"error":{"message":"request (32828 tokens) exceeds the available context size (32768 tokens)"}}'
+    assert auth_compat_proxy._is_context_overflow_error(400, err_bytes) is True
+    assert auth_compat_proxy._is_context_overflow_error(500, err_bytes) is False
+
+    big_dump = "A" * 20000
+    payload = {
+        "model": "qwen4-35b-a3b",
+        "max_tokens": 16384,
+        "messages": [
+            {"role": "user", "content": "INITIAL WORK ORDER MUST BE PRESERVED"},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {}}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": big_dump}]},
+            {"role": "assistant", "content": "turn 2"},
+            {"role": "user", "content": "turn 3"},
+            {"role": "assistant", "content": "turn 4"},
+            {"role": "user", "content": "turn 5"},
+            {"role": "assistant", "content": "turn 6"},
+            {"role": "user", "content": "LATEST MESSAGE MUST BE PRESERVED"},
+        ],
+    }
+    pruned, reclaimed = auth_compat_proxy._prune_payload_for_context_overflow(
+        payload, keep_recent=4, max_tool_result_chars=1000
+    )
+    assert reclaimed >= 18000
+    assert pruned["messages"][0]["content"] == "INITIAL WORK ORDER MUST BE PRESERVED"
+    assert pruned["messages"][-1]["content"] == "LATEST MESSAGE MUST BE PRESERVED"
+    trimmed_tr = pruned["messages"][2]["content"][0]["content"]
+    assert len(trimmed_tr) < 1200
+    assert "trimmed by qwen4-proxy" in trimmed_tr
+    assert pruned["max_tokens"] <= 4096
 
 
 def test_auth_proxy_strips_thinking_when_reasoning_effort_off() -> None:

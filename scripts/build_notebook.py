@@ -338,6 +338,8 @@ else:
         "--min-p", str(SAMPLING["min_p"]),
         "--presence-penalty", str(SAMPLING["presence_penalty"]),
     ]
+    if PROF.get("kv_unified", True):
+        backend_cmd.append("--kv-unified")
     if ENABLE_MTP_SPECULATIVE:
         spec_type = str(spec_cfg.get("type", "draft-mtp"))
         draft_n_max = int(PROF.get("spec_draft_n_max", spec_cfg.get("draft_n_max", 3)))
@@ -394,6 +396,8 @@ proxy_env.update({
     "ACTIVE_ENGINE": engine_label,
     "PROXY_REASONING_EFFORT": REASONING_EFFORT,
     "PROXY_MTP_ENABLED": "1" if ENABLE_MTP_SPECULATIVE else "0",
+    "PROXY_SLOT_CTX_SIZE": str(PROF["ctx_size"] if PROF.get("kv_unified", True) else max(4096, int(PROF["ctx_size"]) // max(1, int(PROF["parallel"])))),
+    "PROXY_AUTO_PRUNE_OVERFLOW": "1",
     "PROXY_HOST": PROXY_HOST,
     "PROXY_PORT": str(PROXY_PORT),
 })

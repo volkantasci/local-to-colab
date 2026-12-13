@@ -205,6 +205,8 @@ def build_llama_server_cmd(
         "--presence-penalty",
         str(sampling["presence_penalty"]),
     ]
+    if profile.get("kv_unified", True):
+        cmd.append("--kv-unified")
     if use_mtp:
         spec_type = str(spec_cfg.get("type", "draft-mtp"))
         draft_n_max = int(profile.get("spec_draft_n_max", spec_cfg.get("draft_n_max", 3)))
@@ -373,6 +375,7 @@ def main() -> int:
         wait_for_health(backend_health, api_key, timeout_s=600)
         print("[backend] Inference engine is READY.")
 
+        slot_ctx = int(profile["ctx_size"]) if profile.get("kv_unified", True) else max(4096, int(profile["ctx_size"]) // max(1, int(profile["parallel"])))
         proxy_env = os.environ.copy()
         proxy_env.update(
             {
@@ -384,6 +387,8 @@ def main() -> int:
                 "ACTIVE_ENGINE": engine_label,
                 "PROXY_REASONING_EFFORT": str(defaults.get("reasoning_effort", "low")),
                 "PROXY_MTP_ENABLED": "1" if (defaults.get("speculative") or {}).get("enabled", True) else "0",
+                "PROXY_SLOT_CTX_SIZE": str(slot_ctx),
+                "PROXY_AUTO_PRUNE_OVERFLOW": "1",
                 "PROXY_HOST": str(defaults["proxy_host"]),
                 "PROXY_PORT": str(defaults["proxy_port"]),
             }

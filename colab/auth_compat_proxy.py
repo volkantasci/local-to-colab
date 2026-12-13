@@ -42,6 +42,9 @@ ACTIVE_PROFILE = os.environ.get("ACTIVE_PROFILE", "unknown")
 ACTIVE_ENGINE = os.environ.get("ACTIVE_ENGINE", "llama_cpp")
 PROXY_REASONING_EFFORT = os.environ.get("PROXY_REASONING_EFFORT", "auto").strip().lower()
 PROXY_MTP_ENABLED = os.environ.get("PROXY_MTP_ENABLED", "1") == "1"
+PROXY_SLOT_CTX_SIZE = int(os.environ.get("PROXY_SLOT_CTX_SIZE", "65536"))
+PROXY_MAX_OUTPUT_TOKENS = int(os.environ.get("PROXY_MAX_OUTPUT_TOKENS", "16384"))
+PROXY_AUTO_PRUNE_OVERFLOW = os.environ.get("PROXY_AUTO_PRUNE_OVERFLOW", "1") == "1"
 STRIP_CACHE_CONTROL = os.environ.get("PROXY_STRIP_CACHE_CONTROL", "0") == "1"
 NORMALIZE_ADAPTIVE_THINKING = os.environ.get("PROXY_NORMALIZE_ADAPTIVE_THINKING", "1") == "1"
 ADAPTIVE_THINKING_BUDGET = int(os.environ.get("PROXY_ADAPTIVE_THINKING_BUDGET", "8192"))
@@ -161,9 +164,12 @@ def _normalize_anthropic_payload(payload: dict[str, Any]) -> dict[str, Any]:
             budget = min(ADAPTIVE_THINKING_BUDGET, max(1024, max_tokens - 512))
             data["thinking"] = {"type": "enabled", "budget_tokens": budget}
 
-    # Ensure max_tokens is >= 1 (vLLM rejects max_tokens=0 pre-warm requests)
-    if "max_tokens" in data and isinstance(data["max_tokens"], int) and data["max_tokens"] <= 0:
-        data["max_tokens"] = 1
+    # Ensure max_tokens is >= 1 and bounded sensibly so Claude Code doesn't blow the slot context
+    if "max_tokens" in data and isinstance(data["max_tokens"], int):
+        if data["max_tokens"] <= 0:
+            data["max_tokens"] = 1
+        elif PROXY_MAX_OUTPUT_TOKENS > 0 and data["max_tokens"] > PROXY_MAX_OUTPUT_TOKENS:
+            data["max_tokens"] = PROXY_MAX_OUTPUT_TOKENS
 
     # Drop Anthropic-specific beta-only envelope keys unsupported by local servers
     for unsupported_key in ("context_management", "output_config", "container", "mcp_servers"):
@@ -173,6 +179,88 @@ def _normalize_anthropic_payload(payload: dict[str, Any]) -> dict[str, Any]:
         data = _strip_cache_control_recursive(data)
 
     return data
+
+
+def _is_context_overflow_error(status_code: int, body_bytes: bytes) -> bool:
+    if status_code != 400:
+        return False
+    text = body_bytes.decode("utf-8", errors="ignore").lower()
+    return (
+        "exceeds the available context size" in text
+        or "exceed_context_size" in text
+        or "maximum context length" in text
+    )
+
+
+def _prune_payload_for_context_overflow(
+    payload: dict[str, Any],
+    *,
+    keep_recent: int = 6,
+    max_tool_result_chars: int = 1200,
+    aggressive: bool = False,
+) -> tuple[dict[str, Any], int]:
+    """
+    Self-healing fallback when upstream rejects a request with 400 context-overflow.
+
+    Preserves system prompt, the initial user work order (messages[0]), and the most
+    recent `keep_recent` messages while trimming bulky older `tool_result` (and in
+    aggressive pass, older bulky assistant/user text) blocks so Claude Code can
+    continue or complete automatic compaction instead of crashing.
+    Returns (pruned_payload, chars_reclaimed).
+    """
+    import copy
+
+    pruned = copy.deepcopy(payload)
+    messages = pruned.get("messages")
+    if not isinstance(messages, list) or len(messages) <= 2:
+        return pruned, 0
+
+    reclaimed = 0
+    end_idx = max(1, len(messages) - keep_recent)
+    stub_note = (
+        "\n... [trimmed by qwen4-proxy to stay within context window; "
+        "re-read targeted line ranges if needed]"
+    )
+
+    for idx in range(1, end_idx):
+        msg = messages[idx]
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if isinstance(content, str):
+            limit = max_tool_result_chars if aggressive else max_tool_result_chars * 2
+            if len(content) > limit:
+                reclaimed += len(content) - limit
+                msg["content"] = content[:limit] + stub_note
+        elif isinstance(content, list):
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                btype = block.get("type")
+                if btype == "tool_result":
+                    sub = block.get("content")
+                    if isinstance(sub, str) and len(sub) > max_tool_result_chars:
+                        reclaimed += len(sub) - max_tool_result_chars
+                        block["content"] = sub[:max_tool_result_chars] + stub_note
+                    elif isinstance(sub, list):
+                        for item in sub:
+                            if isinstance(item, dict) and isinstance(item.get("text"), str):
+                                txt = item["text"]
+                                if len(txt) > max_tool_result_chars:
+                                    reclaimed += len(txt) - max_tool_result_chars
+                                    item["text"] = txt[:max_tool_result_chars] + stub_note
+                elif aggressive and btype in ("text", "thinking"):
+                    key = "text" if btype == "text" else "thinking"
+                    txt = block.get(key)
+                    if isinstance(txt, str) and len(txt) > max_tool_result_chars:
+                        reclaimed += len(txt) - max_tool_result_chars
+                        block[key] = txt[:max_tool_result_chars] + stub_note
+
+    # Also ensure max_tokens leaves room when retrying after overflow
+    if isinstance(pruned.get("max_tokens"), int) and pruned["max_tokens"] > 4096:
+        pruned["max_tokens"] = 4096
+
+    return pruned, reclaimed
 
 
 def _build_upstream_headers(request: Request, is_json: bool = False) -> dict[str, str]:
@@ -237,6 +325,8 @@ async def health(request: Request) -> Response:
             "engine": ACTIVE_ENGINE,
             "reasoning_effort": PROXY_REASONING_EFFORT,
             "mtp_enabled": PROXY_MTP_ENABLED,
+            "slot_ctx_size": PROXY_SLOT_CTX_SIZE,
+            "auto_prune_overflow": PROXY_AUTO_PRUNE_OVERFLOW,
         },
     )
 
@@ -333,64 +423,120 @@ async def anthropic_messages(request: Request) -> Response:
     upstream_headers = _build_upstream_headers(request, is_json=True)
 
     if is_stream:
-        req = _client.build_request(
-            "POST",
-            "/v1/messages",
-            headers=upstream_headers,
-            content=encoded_body,
-        )
-        upstream_resp = await _client.send(req, stream=True)
-        resp_headers = _filter_response_headers(upstream_resp.headers)
-        resp_headers["Cache-Control"] = "no-cache"
-        resp_headers["X-Accel-Buffering"] = "no"
+        candidate = normalized
+        attempt_plans = [
+            (False, 0, 0),
+            (False, 6, 1200),
+            (True, 3, 400),
+        ]
+        max_attempts = len(attempt_plans) if PROXY_AUTO_PRUNE_OVERFLOW else 1
+        last_err_body = b""
+        last_status = 500
+        last_ct = "application/json"
 
-        if upstream_resp.status_code >= 400:
-            err_body = await upstream_resp.aread()
-            await upstream_resp.aclose()
-            elapsed_ms = int((time.monotonic() - t0) * 1000)
-            logger.warning(
-                "POST /v1/messages stream=true orig_model=%s tools=%d status=%d latency_ms=%d",
-                orig_model,
-                tools_count,
-                upstream_resp.status_code,
-                elapsed_ms,
-            )
-            return Response(
-                content=err_body,
-                status_code=upstream_resp.status_code,
-                media_type=upstream_resp.headers.get("content-type", "application/json"),
-            )
-
-        async def _stream_generator() -> AsyncIterator[bytes]:
-            try:
-                async for chunk in upstream_resp.aiter_raw():
-                    if chunk:
-                        yield chunk
-            finally:
-                await upstream_resp.aclose()
-                elapsed_ms = int((time.monotonic() - t0) * 1000)
-                logger.info(
-                    "POST /v1/messages stream=true orig_model=%s->%s tools=%d status=%d latency_ms=%d",
-                    orig_model,
-                    SERVED_MODEL_NAME,
-                    tools_count,
-                    upstream_resp.status_code,
-                    elapsed_ms,
+        for idx in range(max_attempts):
+            if idx > 0:
+                aggressive, keep_recent, max_chars = attempt_plans[idx]
+                candidate, reclaimed = _prune_payload_for_context_overflow(
+                    candidate,
+                    keep_recent=keep_recent,
+                    max_tool_result_chars=max_chars,
+                    aggressive=aggressive,
+                )
+                if reclaimed <= 0:
+                    break
+                logger.warning(
+                    "Context overflow self-heal pass %d (aggressive=%s): reclaimed %d chars; retrying /v1/messages",
+                    idx,
+                    aggressive,
+                    reclaimed,
                 )
 
-        return StreamingResponse(
-            _stream_generator(),
-            status_code=upstream_resp.status_code,
-            headers=resp_headers,
-            media_type=upstream_resp.headers.get("content-type", "text/event-stream"),
-        )
+            encoded_try = json.dumps(candidate, ensure_ascii=False).encode("utf-8")
+            req = _client.build_request(
+                "POST",
+                "/v1/messages",
+                headers=upstream_headers,
+                content=encoded_try,
+            )
+            upstream_resp = await _client.send(req, stream=True)
+            resp_headers = _filter_response_headers(upstream_resp.headers)
+            resp_headers["Cache-Control"] = "no-cache"
+            resp_headers["X-Accel-Buffering"] = "no"
 
-    # Non-streaming request
-    upstream_resp = await _client.post(
-        "/v1/messages",
-        headers=upstream_headers,
-        content=encoded_body,
-    )
+            if upstream_resp.status_code < 400:
+                async def _stream_generator(resp: httpx.Response = upstream_resp) -> AsyncIterator[bytes]:
+                    try:
+                        async for chunk in resp.aiter_raw():
+                            if chunk:
+                                yield chunk
+                    finally:
+                        await resp.aclose()
+                        elapsed_ms = int((time.monotonic() - t0) * 1000)
+                        logger.info(
+                            "POST /v1/messages stream=true orig_model=%s->%s tools=%d status=%d latency_ms=%d",
+                            orig_model,
+                            SERVED_MODEL_NAME,
+                            tools_count,
+                            resp.status_code,
+                            elapsed_ms,
+                        )
+
+                return StreamingResponse(
+                    _stream_generator(),
+                    status_code=upstream_resp.status_code,
+                    headers=resp_headers,
+                    media_type=upstream_resp.headers.get("content-type", "text/event-stream"),
+                )
+
+            last_err_body = await upstream_resp.aread()
+            last_status = upstream_resp.status_code
+            last_ct = upstream_resp.headers.get("content-type", "application/json")
+            await upstream_resp.aclose()
+            if not (PROXY_AUTO_PRUNE_OVERFLOW and _is_context_overflow_error(last_status, last_err_body)):
+                break
+
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        logger.warning(
+            "POST /v1/messages stream=true orig_model=%s tools=%d status=%d latency_ms=%d detail=%s",
+            orig_model,
+            tools_count,
+            last_status,
+            elapsed_ms,
+            last_err_body.decode("utf-8", errors="ignore")[:300],
+        )
+        return Response(content=last_err_body, status_code=last_status, media_type=last_ct)
+
+    # Non-streaming request (with identical overflow self-heal)
+    candidate = normalized
+    attempt_plans = [(False, 0, 0), (False, 6, 1200), (True, 3, 400)]
+    max_attempts = len(attempt_plans) if PROXY_AUTO_PRUNE_OVERFLOW else 1
+    upstream_resp = None
+    for idx in range(max_attempts):
+        if idx > 0:
+            aggressive, keep_recent, max_chars = attempt_plans[idx]
+            candidate, reclaimed = _prune_payload_for_context_overflow(
+                candidate, keep_recent=keep_recent, max_tool_result_chars=max_chars, aggressive=aggressive
+            )
+            if reclaimed <= 0:
+                break
+            logger.warning(
+                "Context overflow self-heal pass %d (non-stream): reclaimed %d chars; retrying",
+                idx,
+                reclaimed,
+            )
+        encoded_try = json.dumps(candidate, ensure_ascii=False).encode("utf-8")
+        upstream_resp = await _client.post(
+            "/v1/messages",
+            headers=upstream_headers,
+            content=encoded_try,
+        )
+        if upstream_resp.status_code < 400 or not (
+            PROXY_AUTO_PRUNE_OVERFLOW and _is_context_overflow_error(upstream_resp.status_code, upstream_resp.content)
+        ):
+            break
+
+    assert upstream_resp is not None
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     logger.info(
         "POST /v1/messages stream=false orig_model=%s->%s tools=%d status=%d latency_ms=%d",

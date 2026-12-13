@@ -79,7 +79,7 @@ def print_config_table(eff: colab_config.EffectiveColabConfig) -> None:
             ("gpu", f"{eff.gpu} (high_mem={eff.high_mem})"),
             ("engine", "vLLM (FP8)" if eff.use_vllm else "llama-server (CUDA 12.8)"),
             ("quant", "Qwen4-35B-A3B-FP8" if eff.use_vllm else eff.quant),
-            ("ctx_size", str(eff.ctx_size)),
+            ("ctx_size", f"{eff.ctx_size} (unified KV shared across {eff.parallel} slot(s))"),
             ("parallel", str(eff.parallel)),
             ("batch_size / ubatch_size", f"{eff.batch_size} / {eff.ubatch_size}"),
             ("lazy_mode", eff.lazy_mode),

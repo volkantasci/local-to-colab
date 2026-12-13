@@ -86,11 +86,12 @@ profiles:
     weights_gb: 19.11
     engram_gb: 10.73
     estimated_vram_gb: 21.3
-    ctx_size: 65536
+    ctx_size: 131072
     batch_size: 2048
     ubatch_size: 512
     n_gpu_layers: 99
     parallel: 2
+    kv_unified: true
     load_mode: none
     lazy_mode: "off"
     spec_draft_n_max: 3
@@ -126,6 +127,7 @@ profiles:
     ubatch_size: 1024
     n_gpu_layers: 99
     parallel: 2
+    kv_unified: true
     load_mode: none
     lazy_mode: "off"
     spec_draft_n_max: 3
@@ -161,6 +163,7 @@ profiles:
     ubatch_size: 1024
     n_gpu_layers: 99
     parallel: 4
+    kv_unified: true
     load_mode: mmap
     lazy_mode: "off"
     spec_draft_n_max: 3

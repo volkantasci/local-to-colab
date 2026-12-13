@@ -28,6 +28,7 @@ import json
 import os
 import re
 import secrets
+import signal
 import subprocess
 import sys
 import time
@@ -57,10 +58,14 @@ WORKER_SYSTEM_PROMPT = (
     "Follow these strict engineering rules:\n"
     "1. Implement ONLY what is specified in the work order; do not make unrelated edits.\n"
     "2. Use your file and shell tools directly to read, write, edit, and verify code.\n"
-    "3. Run the verification/test commands requested in the work order before finishing.\n"
-    "4. Keep all code, comments, commit messages, and final summary strictly in clear English.\n"
-    "5. Do NOT invoke supervisor dispatch scripts (such as scripts/dispatch.py or scripts/worker.sh).\n"
-    "6. In your final response, concisely report: (a) files created/modified, (b) commands run "
+    "3. Protect your context window: prefer Glob/Grep and targeted line ranges (offset/limit) "
+    "instead of reading large generated files verbatim (e.g., .ipynb notebooks, lockfiles like "
+    "uv.lock/package-lock.json, or minified bundles). Avoid redundant file re-reads and finish "
+    "cleanly in as few turns as practical.\n"
+    "4. Run the verification/test commands requested in the work order before finishing.\n"
+    "5. Keep all code, comments, commit messages, and final summary strictly in clear English.\n"
+    "6. Do NOT invoke supervisor dispatch scripts (such as scripts/dispatch.py or scripts/worker.sh).\n"
+    "7. In your final response, concisely report: (a) files created/modified, (b) commands run "
     "and their pass/fail results, and (c) any caveats or unresolved issues."
 )
 
@@ -358,6 +363,7 @@ def main() -> int:
     parser.add_argument("--workdir", default=".", help="Subdirectory relative to /workspace inside container (default: .)")
     parser.add_argument("--test-cmd", default="", help="Shell command run inside the container after worker finishes (e.g. 'pytest -q sandbox')")
     parser.add_argument("--timeout", type=int, default=None, help="Worker timeout in seconds (overrides WORKER_TIMEOUT_SECONDS)")
+    parser.add_argument("--max-output-tokens", type=int, default=None, help="Max output tokens per turn (default: WORKER_MAX_OUTPUT_TOKENS or 8192)")
     parser.add_argument("--model", default=None, help="Model override (default: COLAB_SERVED_MODEL from .env)")
     parser.add_argument("--allowed-tools", default="", help="Optional comma-separated Claude Code --allowed-tools restriction")
     parser.add_argument("--revision-of", default="", help="Previous run_id if this is a targeted revision order")
@@ -396,6 +402,11 @@ def main() -> int:
     profile = cfg("COLAB_PROFILE", "pro-l4-24gb")
     workspace_dir = Path(cfg("WORKSPACE_DIR", str(ROOT_DIR))).resolve()
     timeout_s = args.timeout if args.timeout is not None else int(cfg("WORKER_TIMEOUT_SECONDS", "600"))
+    max_output_tokens = (
+        args.max_output_tokens
+        if args.max_output_tokens is not None
+        else int(cfg("WORKER_MAX_OUTPUT_TOKENS", "8192"))
+    )
     permission_mode = cfg("WORKER_PERMISSION_MODE", "bypassPermissions")
 
     # Resolve container working directory safely inside /workspace
@@ -451,6 +462,8 @@ def main() -> int:
         "-w",
         container_workdir,
         "-e",
+        f"QWEN4_RUN_ID={run_id}",
+        "-e",
         f"ANTHROPIC_BASE_URL={base_url}",
         "-e",
         f"ANTHROPIC_AUTH_TOKEN={api_key}",
@@ -466,6 +479,8 @@ def main() -> int:
         f"ANTHROPIC_DEFAULT_HAIKU_MODEL={model}",
         "-e",
         f"CLAUDE_CODE_SUBAGENT_MODEL={model}",
+        "-e",
+        f"CLAUDE_CODE_MAX_OUTPUT_TOKENS={max_output_tokens}",
         "-e",
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
         "-e",
@@ -496,23 +511,64 @@ def main() -> int:
     print(f"[dispatch] Endpoint   : {base_url} (model={model}, profile={profile})")
     print(f"[dispatch] Dispatching English work order ({len(work_order)} chars) ...")
 
+    def _kill_in_container_run() -> None:
+        """Terminate ONLY the in-container claude process tagged with QWEN4_RUN_ID=<run_id>."""
+        killer = (
+            f"for p in /proc/[0-9]*/environ; do "
+            f"  if grep -qz 'QWEN4_RUN_ID={run_id}' \"$p\" 2>/dev/null; then "
+            f"    pid=\"${{p#/proc/}}\"; pid=\"${{pid%/environ}}\"; "
+            f"    kill -TERM \"$pid\" 2>/dev/null || true; "
+            f"  fi; "
+            f"done"
+        )
+        subprocess.run(["podman", "exec", container_name, "bash", "-lc", killer], capture_output=True, timeout=10)
+
     t0 = time.monotonic()
     timed_out = False
+    interrupted = False
+    proc = subprocess.Popen(podman_cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def _on_signal(signum: int, _frame: Any) -> None:
+        nonlocal interrupted
+        interrupted = True
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+        try:
+            _kill_in_container_run()
+        except Exception:
+            pass
+        raise KeyboardInterrupt(f"Received signal {signum}")
+
+    prev_sigterm = signal.signal(signal.SIGTERM, _on_signal)
     try:
-        proc = subprocess.run(
-            podman_cmd,
-            text=True,
-            capture_output=True,
-            timeout=timeout_s,
-        )
+        stdout_text, stderr_text = proc.communicate(timeout=timeout_s)
         exit_code = proc.returncode
-        stdout_text = proc.stdout
-        stderr_text = proc.stderr
-    except subprocess.TimeoutExpired as exc:
+    except subprocess.TimeoutExpired:
         timed_out = True
+        proc.terminate()
+        _kill_in_container_run()
+        try:
+            stdout_text, stderr_text = proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            stdout_text, stderr_text = proc.communicate()
         exit_code = 124
-        stdout_text = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
-        stderr_text = ((exc.stderr or "") if isinstance(exc.stderr, str) else "") + f"\n[dispatch] Timed out after {timeout_s}s."
+        stderr_text = (stderr_text or "") + f"\n[dispatch] Timed out after {timeout_s}s; terminated in-container worker."
+    except KeyboardInterrupt:
+        interrupted = True
+        proc.terminate()
+        _kill_in_container_run()
+        try:
+            stdout_text, stderr_text = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            stdout_text, stderr_text = proc.communicate()
+        exit_code = 130
+        stderr_text = (stderr_text or "") + "\n[dispatch] Interrupted by signal; cleaned up in-container worker."
+    finally:
+        signal.signal(signal.SIGTERM, prev_sigterm)
     latency_s = round(time.monotonic() - t0, 2)
 
     parsed = parse_claude_json(stdout_text)

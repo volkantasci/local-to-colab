@@ -279,6 +279,8 @@ def main() -> int:
             "--min-p", str(sampling["min_p"]),
             "--presence-penalty", str(sampling["presence_penalty"]),
         ]
+        if prof.get("kv_unified", True):
+            backend_cmd.append("--kv-unified")
         if mtp_enabled:
             spec_type = str(spec_cfg.get("type", "draft-mtp"))
             draft_n_max = int(prof.get("spec_draft_n_max", spec_cfg.get("draft_n_max", 3)))
@@ -323,6 +325,7 @@ def main() -> int:
         raise TimeoutError("Timed out waiting for inference backend readiness.")
     print("[bootstrap] Inference backend is READY!", flush=True)
 
+    slot_ctx = int(prof["ctx_size"]) if prof.get("kv_unified", True) else max(4096, int(prof["ctx_size"]) // max(1, int(prof["parallel"])))
     proxy_env = os.environ.copy()
     proxy_env.update(
         {
@@ -334,6 +337,8 @@ def main() -> int:
             "ACTIVE_ENGINE": engine_label,
             "PROXY_REASONING_EFFORT": reasoning_effort,
             "PROXY_MTP_ENABLED": "1" if mtp_enabled else "0",
+            "PROXY_SLOT_CTX_SIZE": str(slot_ctx),
+            "PROXY_AUTO_PRUNE_OVERFLOW": "1",
             "PROXY_HOST": proxy_host,
             "PROXY_PORT": str(proxy_port),
         }
