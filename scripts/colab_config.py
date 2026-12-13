@@ -38,6 +38,14 @@ QUANT_CATALOG: dict[str, dict[str, Any]] = {
     "UD-Q4_K_XL": {"weights_gb": 23.02, "engram_gb": 10.73, "tier_hint": "A100 40GB"},
     "UD-Q6_K_XL": {"weights_gb": 28.36, "engram_gb": 20.27, "tier_hint": "A100 40GB"},
     "UD-Q8_K_XL": {"weights_gb": 37.75, "engram_gb": 20.27, "tier_hint": "A100 80GB / H100"},
+    # Fable-5 Coding Distilled (single-file GGUFs; separate engram table via --ple)
+    "F5-IQ2_XXS": {"weights_gb": 12.76, "engram_gb": 10.73, "tier_hint": "Fable5 T4 16GB"},
+    "F5-IQ2_XS": {"weights_gb": 13.67, "engram_gb": 10.73, "tier_hint": "Fable5 T4 16GB (tight)"},
+    "F5-IQ4_XS": {"weights_gb": 18.31, "engram_gb": 10.73, "tier_hint": "Fable5 L4 24GB"},
+    "F5-Q3_K_M": {"weights_gb": 16.21, "engram_gb": 10.73, "tier_hint": "Fable5 L4 24GB (headroom)"},
+    "F5-Q4_K_M": {"weights_gb": 20.49, "engram_gb": 20.27, "tier_hint": "Fable5 A100 40GB"},
+    "F5-Q6_K": {"weights_gb": 28.41, "engram_gb": 20.27, "tier_hint": "Fable5 A100 40GB (recommended)"},
+    "F5-Q8_0": {"weights_gb": 36.83, "engram_gb": 20.27, "tier_hint": "Fable5 A100 80GB / H100"},
 }
 
 GPU_SPECS: dict[str, dict[str, Any]] = {
@@ -54,6 +62,9 @@ PROFILE_DEFAULT_GPU: dict[str, tuple[str, bool]] = {
     "pro-l4-24gb": ("L4", False),
     "pro-a100-40gb": ("A100", False),
     "ultra-a100-80gb": ("A100", True),
+    "fable5-l4-24gb": ("L4", False),
+    "fable5-a100-40gb": ("A100", False),
+    "fable5-a100-80gb": ("A100", True),
 }
 
 ALLOWED_GPUS = ("T4", "L4", "A100", "H100", "G4")
@@ -109,6 +120,7 @@ class EffectiveColabConfig:
     session: str = "qwen4-worker"
     idle_timeout_minutes: int = 0
     engram_in_vram: bool = False
+    engram_gb: float = 0.0
     sources: dict[str, str] = field(default_factory=dict)
 
     def to_env_overrides(self) -> dict[str, str]:
@@ -320,6 +332,12 @@ def resolve_config(
     gpu = str(pick("gpu", "COLAB_GPU", prof_gpu, tied_to_profile=True)).upper()
     high_mem = _parse_bool(pick("high_mem", "COLAB_HIGH_MEM", prof_high_mem, tied_to_profile=True))
     quant = str(pick("quant", "COLAB_QUANT", prof["quant_dir"], tied_to_profile=True))
+    allowed_quants = prof.get("allowed_quants")
+    if allowed_quants and quant not in allowed_quants:
+        raise ValueError(
+            f"Quant {quant!r} is not valid for profile {profile!r}. "
+            f"Choose from: {', '.join(allowed_quants)}"
+        )
     ctx_size = int(pick("ctx_size", "COLAB_CTX_SIZE", prof["ctx_size"], tied_to_profile=True))
     parallel = int(pick("parallel", "COLAB_PARALLEL", prof["parallel"], tied_to_profile=True))
     batch_size = int(pick("batch_size", "COLAB_BATCH_SIZE", prof.get("batch_size", 2048), tied_to_profile=True))
@@ -339,6 +357,7 @@ def resolve_config(
     idle_timeout_minutes = max(0, int(round(float(raw_idle))))
 
     engram_in_vram = len(prof.get("override_tensors", [])) == 0 and (gpu in ("H100",) or (gpu == "A100" and high_mem))
+    engram_gb = float(prof.get("engram_gb", QUANT_CATALOG.get(quant, {}).get("engram_gb", 0.0)))
 
     resolved = EffectiveColabConfig(
         profile=profile,
@@ -362,6 +381,7 @@ def resolve_config(
         session=session,
         idle_timeout_minutes=idle_timeout_minutes,
         engram_in_vram=engram_in_vram,
+        engram_gb=engram_gb,
         sources=sources,
     )
     validate_config(resolved)
@@ -418,7 +438,7 @@ def estimate_vram_and_speed(cfg: EffectiveColabConfig) -> dict[str, Any]:
     else:
         q = QUANT_CATALOG.get(cfg.quant, QUANT_CATALOG["UD-IQ4_XS"])
         weights_gb = float(q["weights_gb"])
-        engram_gb = float(q["engram_gb"])
+        engram_gb = float(cfg.engram_gb or q["engram_gb"])
         kv_mult = {"q4_0": 0.55, "q8_0": 1.0, "f16": 1.85}.get(cfg.cache_kv, 1.0)
         # Empirically calibrated to 3 live NVIDIA L4 measurements:
         #   64K p=1 ub=512 mtp=off -> 19.66 GiB | 64K p=2 ub=512 mtp=on -> 20.60 GiB
@@ -526,6 +546,7 @@ def auto_fix_config(cfg: EffectiveColabConfig) -> tuple[EffectiveColabConfig, li
         ubatch_size = min(batch_size, 512)
         fixes.append(f"Reduced ubatch_size to {ubatch_size} (must be <= batch_size)")
 
+    is_fable5 = str(profile).startswith("fable5-")
     if gpu == "T4":
         if lazy_mode != "on":
             lazy_mode = "on"
@@ -539,7 +560,11 @@ def auto_fix_config(cfg: EffectiveColabConfig) -> tuple[EffectiveColabConfig, li
         if parallel > 1:
             parallel = 1
             fixes.append("Set parallel=1 for T4 16GB")
-        if quant not in ("UD-IQ2_XXS", "UD-IQ2_XS"):
+        if is_fable5:
+            if quant not in ("F5-IQ2_XXS", "F5-IQ2_XS"):
+                quant = "F5-IQ2_XXS"
+                fixes.append("Switched quant to F5-IQ2_XXS (fits T4 16GB)")
+        elif quant not in ("UD-IQ2_XXS", "UD-IQ2_XS"):
             quant = "UD-IQ2_XXS"
             fixes.append("Switched quant to UD-IQ2_XXS (fits T4 16GB)")
         if ctx_size > 32768:
@@ -550,8 +575,8 @@ def auto_fix_config(cfg: EffectiveColabConfig) -> tuple[EffectiveColabConfig, li
             ubatch_size = 512
             fixes.append("Set ubatch_size=512 (keeps MTP + 131K safe on L4 24GB)")
         if QUANT_CATALOG.get(quant, {}).get("weights_gb", 99) > 19.2:
-            quant = "UD-IQ4_XS"
-            fixes.append("Switched quant to UD-IQ4_XS (optimal fit for L4 24GB)")
+            quant = "F5-IQ4_XS" if is_fable5 else "UD-IQ4_XS"
+            fixes.append(f"Switched quant to {quant} (optimal fit for L4 24GB)")
         if ctx_size > 131072:
             ctx_size = 131072
             fixes.append("Capped ctx_size to 131072 for L4 24GB")
@@ -560,8 +585,8 @@ def auto_fix_config(cfg: EffectiveColabConfig) -> tuple[EffectiveColabConfig, li
             fixes.append("Capped parallel slots to 2 for L4 24GB")
     elif gpu == "A100" and not high_mem and profile != "ultra-a100-80gb":
         if QUANT_CATALOG.get(quant, {}).get("weights_gb", 99) > 29.0:
-            quant = "UD-Q6_K_XL"
-            fixes.append("Switched quant to UD-Q6_K_XL (optimal fit for A100 40GB)")
+            quant = "F5-Q6_K" if is_fable5 else "UD-Q6_K_XL"
+            fixes.append(f"Switched quant to {quant} (optimal fit for A100 40GB)")
         if ctx_size > 196608:
             ctx_size = 131072
             fixes.append("Set ctx_size=131072 for A100 40GB")

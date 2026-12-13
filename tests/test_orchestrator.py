@@ -1900,3 +1900,96 @@ async def test_colab_tui_guard_switch_persists_and_launches_with_guard(tmp_path:
     assert app.return_value == "launch"
     assert app._launch_guard is True
     assert colab_config.load_env_file(env_file)["COLAB_GUARD_ENABLED"] == "1"
+
+
+def test_fable5_profiles_reuse_unsloth_engram_and_validate_quants() -> None:
+    import colab_config
+
+    profiles = yaml.safe_load((ROOT / "config" / "profiles.yaml").read_text(encoding="utf-8"))["profiles"]
+    expected = {
+        "fable5-l4-24gb": ("F5-IQ4_XS", "engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file"),
+        "fable5-a100-40gb": ("F5-Q6_K", "engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file"),
+        "fable5-a100-80gb": ("F5-Q8_0", "engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file"),
+    }
+    for name, (default_quant, ple_file) in expected.items():
+        prof = profiles[name]
+        assert prof["hf_repo"] == "banyohavlusu23/Qwen4-35B-A3B-Fable-5-Coding-Distilled-GGUF"
+        assert prof["served_model_name"] == "qwen4-fable5-coding"
+        assert prof["ple_hf_repo"] == "unsloth/Qwen4-35B-A3B-GGUF"
+        assert prof["ple_file"] == ple_file
+        assert prof["quant_dir"] == default_quant
+        assert prof["quant_files"][default_quant]["primary_file"] == prof["primary_file"]
+        assert default_quant in prof["allowed_quants"]
+
+        cfg = colab_config.resolve_config(cli_overrides={"profile": name}, env_dict={})
+        assert cfg.quant == default_quant
+        assert cfg.engram_gb == prof["engram_gb"]
+        assert cfg.engram_in_vram is False
+        est = colab_config.estimate_vram_and_speed(cfg)
+        assert est["status"] in ("SAFE", "TIGHT")
+
+    # A Fable5 profile can switch among F5 quants, but must reject base-model quants.
+    cfg_q4 = colab_config.resolve_config(
+        cli_overrides={"profile": "fable5-a100-40gb", "quant": "F5-Q4_K_M"}, env_dict={}
+    )
+    assert cfg_q4.quant == "F5-Q4_K_M"
+    with pytest.raises(ValueError, match="not valid for profile"):
+        colab_config.resolve_config(
+            cli_overrides={"profile": "fable5-a100-40gb", "quant": "UD-Q6_K_XL"}, env_dict={}
+        )
+
+
+def test_fable5_auto_fix_keeps_the_same_model_family() -> None:
+    import colab_config
+
+    cfg = colab_config.resolve_config(
+        cli_overrides={"profile": "fable5-a100-40gb", "quant": "F5-Q8_0"}, env_dict={}
+    )
+    fixed, fixes = colab_config.auto_fix_config(cfg)
+    assert fixed.quant == "F5-Q6_K"
+    assert any("F5-Q6_K" in fix for fix in fixes)
+    assert not fixed.quant.startswith("UD-")
+
+
+def test_remote_bootstrap_supports_ple_and_per_quant_files() -> None:
+    src = (ROOT / "colab" / "remote_bootstrap.py").read_text(encoding="utf-8")
+    assert '"--ple"' in src
+    assert "ple_hf_repo" in src
+    assert "ple_allow_patterns" in src
+    assert "quant_files" in src
+    assert "F5-IQ2_XXS" in src
+
+
+@pytest.mark.asyncio
+async def test_colab_tui_fable5_model_selector_switches_profile_and_quant(tmp_path: Path) -> None:
+    pytest.importorskip("textual")
+    import colab_config
+    import colab_tui
+    from textual.widgets import Select
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "COLAB_PROFILE=pro-l4-24gb\n"
+        "COLAB_API_KEY=qwen4_tui_fable5_secret_123456\n",
+        encoding="utf-8",
+    )
+
+    app = colab_tui.Qwen4ConfigApp(env_path=env_file)
+    async with app.run_test(size=(140, 48)) as pilot:
+        await pilot.pause()
+        app.query_one("#sel-model", Select).value = "fable5"
+        await pilot.pause()
+        assert app.query_one("#sel-quant", Select).value == "F5-IQ4_XS"
+
+        await pilot.click("#preset-a100-40")
+        await pilot.pause()
+        assert app.query_one("#sel-model", Select).value == "fable5"
+        assert app.query_one("#sel-quant", Select).value == "F5-Q6_K"
+        assert app.query_one("#sw-vllm", colab_tui.Switch).disabled is True
+
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+
+    saved = colab_config.load_env_file(env_file)
+    assert saved["COLAB_PROFILE"] == "fable5-a100-40gb"
+    assert saved["COLAB_QUANT"] == "F5-Q6_K"

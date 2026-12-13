@@ -51,6 +51,28 @@ Automated Audit Bundle (`audit_logs/<run_id>/` + `audit_logs/INDEX.md`)
 | `pro-l4-24gb` *(default)* | Colab Pro L4 (24 GB) | `UD-IQ4_XS` (`llama-server`) | 64K–131K | 2 | RAM-pinned (`load-mode=none`) |
 | `pro-a100-40gb` | Colab Pro A100 (40 GB) | `UD-Q6_K_XL` (`llama-server`) | 131K | 2 | RAM-pinned (`load-mode=none`) |
 | `ultra-a100-80gb` | Colab A100 / H100 (80 GB) | `UD-Q8_K_XL` or `vLLM` FP8 | 131K–262K | 2–4 | Full VRAM resident |
+| `fable5-l4-24gb` | Colab Pro L4 (24 GB) | `F5-IQ4_XS` + Unsloth IQ4_NL PLE | 131K | 2 | RAM-pinned (`--ple`, CPU) |
+| `fable5-a100-40gb` | Colab Pro A100 (40 GB) | `F5-Q6_K` + Unsloth Q8_0 PLE | 131K | 2 | RAM-pinned (`--ple`, CPU) |
+| `fable5-a100-80gb` | Colab A100 / H100 (80 GB) | `F5-Q8_0` + Unsloth Q8_0 PLE | 262K | 4 | RAM-pinned (`--ple`, CPU) |
+
+### Fable5 Coding Distilled profiles
+
+`banyohavlusu23/Qwen4-35B-A3B-Fable-5-Coding-Distilled-GGUF` is a community coding/debugging
+fine-tune of Qwen4-35B-A3B. Its GGUFs **omit the unchanged 20B engram/PLE table**, so the
+profiles reuse Unsloth's existing engram table and pass it via `--ple`; no second PLE
+download is needed when the Unsloth cache is already present.
+
+```bash
+qwen4-worker up --profile fable5-l4-24gb --save --guard
+qwen4-worker up --profile fable5-a100-40gb --save --guard
+qwen4-worker up --profile fable5-a100-80gb --save --guard
+
+# Same-VM quant switch within a Fable5 profile:
+qwen4-worker up --profile fable5-a100-40gb --quant F5-Q4_K_M --save
+```
+
+TUI: choose **Model Family → Fable5 Coding Distilled**; the GPU presets then select the
+matching `fable5-*` profile and F5 quant automatically. vLLM FP8 is base-model-only.
 
 ---
 

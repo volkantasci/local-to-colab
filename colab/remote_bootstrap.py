@@ -113,14 +113,19 @@ def main() -> int:
     if profile_name not in cfg["profiles"]:
         raise ValueError(f"Unknown profile '{profile_name}'. Available: {list(cfg['profiles'].keys())}")
     prof = dict(cfg["profiles"][profile_name])
-    served_model = str(defaults["served_model_name"])
+    served_model = str(prof.get("served_model_name") or defaults["served_model_name"])
 
     # Apply explicit runtime overrides forwarded by host CLI / .env
     if os.environ.get("COLAB_QUANT", "").strip():
         qdir = os.environ["COLAB_QUANT"].strip()
         prof["quant_dir"] = qdir
-        prof["primary_file"] = f"{qdir}/Qwen4-35B-A3B-{qdir}-00001-of-00002.gguf"
-        prof["allow_patterns"] = [f"{qdir}/*.gguf"]
+        quant_file = (prof.get("quant_files") or {}).get(qdir)
+        if quant_file:
+            prof["primary_file"] = str(quant_file["primary_file"])
+            prof["allow_patterns"] = list(quant_file["allow_patterns"])
+        else:
+            prof["primary_file"] = f"{qdir}/Qwen4-35B-A3B-{qdir}-00001-of-00002.gguf"
+            prof["allow_patterns"] = [f"{qdir}/*.gguf"]
     if os.environ.get("COLAB_CTX_SIZE", "").strip():
         prof["ctx_size"] = int(os.environ["COLAB_CTX_SIZE"])
     if os.environ.get("COLAB_PARALLEL", "").strip():
@@ -149,6 +154,10 @@ def main() -> int:
         "UD-IQ3_XXS": 18.0, "UD-IQ3_S": 19.0, "UD-Q3_K_XL": 20.0,
         "UD-IQ4_XS": 21.0, "UD-Q4_K_M": 24.5, "UD-Q4_K_XL": 25.5,
         "UD-Q6_K_XL": 30.5, "UD-Q8_K_XL": 42.0,
+        # Fable5 single-file quants (engram is in host RAM via --ple)
+        "F5-IQ2_XXS": 14.0, "F5-IQ2_XS": 15.0, "F5-IQ4_XS": 21.0,
+        "F5-Q3_K_M": 19.0, "F5-Q4_K_M": 24.5, "F5-Q6_K": 32.0,
+        "F5-Q8_0": 42.0,
     }
     required_vram = 60.0 if use_vllm else quant_min_vram.get(str(prof["quant_dir"]), float(prof["min_vram_gb"]))
     if vram_gb + 0.5 < required_vram:
@@ -258,6 +267,24 @@ def main() -> int:
         if not primary_path.exists():
             raise FileNotFoundError(f"Primary GGUF shard missing: {primary_path}")
 
+        # Fable5 (and similar) GGUFs omit the unchanged 20B engram/PLE table.
+        # Reuse Unsloth's table via --ple instead of downloading a second full copy.
+        ple_path = None
+        ple_repo = str(prof.get("ple_hf_repo") or "").strip()
+        if ple_repo:
+            ple_target = MODELS_DIR / ple_repo.replace("/", "__")
+            ple_patterns = prof.get("ple_allow_patterns") or [str(prof["ple_file"])]
+            print(f"[bootstrap] Fetching PLE/engram {ple_repo} ({ple_patterns}) ...", flush=True)
+            snapshot_download(
+                repo_id=ple_repo,
+                local_dir=str(ple_target),
+                allow_patterns=ple_patterns,
+                token=hf_token or None,
+            )
+            ple_path = ple_target / str(prof["ple_file"])
+            if not ple_path.exists():
+                raise FileNotFoundError(f"PLE/engram table missing: {ple_path}")
+
         effective_reasoning = "off" if reasoning_effort == "off" else str(prof["reasoning"])
         # llama.cpp recommends --load-mode none when CPU tensor overrides are used with lazy_mode=off
         has_cpu_override = bool(prof.get("override_tensors"))
@@ -265,6 +292,10 @@ def main() -> int:
         backend_cmd = [
             str(server_bin),
             "--model", str(primary_path),
+        ]
+        if ple_path is not None:
+            backend_cmd.extend(["--ple", str(ple_path)])
+        backend_cmd.extend([
             "--alias", served_model,
             "--host", backend_host,
             "--port", str(backend_port),
@@ -288,7 +319,7 @@ def main() -> int:
             "--top-k", str(sampling["top_k"]),
             "--min-p", str(sampling["min_p"]),
             "--presence-penalty", str(sampling["presence_penalty"]),
-        ]
+        ])
         if prof.get("kv_unified", True):
             backend_cmd.append("--kv-unified")
         if mtp_enabled:
