@@ -1907,9 +1907,9 @@ def test_fable5_profiles_reuse_unsloth_engram_and_validate_quants() -> None:
 
     profiles = yaml.safe_load((ROOT / "config" / "profiles.yaml").read_text(encoding="utf-8"))["profiles"]
     expected = {
-        "fable5-l4-24gb": ("F5-IQ4_XS", "engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file"),
-        "fable5-a100-40gb": ("F5-Q6_K", "engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file"),
-        "fable5-a100-80gb": ("F5-Q8_0", "engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file"),
+        "fable5-l4-24gb": ("F5-IQ4_XS", "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"),
+        "fable5-a100-40gb": ("F5-Q6_K", "UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf"),
+        "fable5-a100-80gb": ("F5-Q8_0", "UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf"),
     }
     for name, (default_quant, ple_file) in expected.items():
         prof = profiles[name]

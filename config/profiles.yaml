@@ -249,9 +249,9 @@ profiles:
     quant_files: *fable5_quant_files
     allowed_quants: *fable5_allowed_quants
     ple_hf_repo: unsloth/Qwen4-35B-A3B-GGUF
-    ple_file: engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file
+    ple_file: UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf
     ple_allow_patterns:
-      - "engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf_file"
+      - "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf"
     weights_gb: 18.31
     engram_gb: 10.73
     estimated_vram_gb: 20.0
@@ -292,9 +292,9 @@ profiles:
     quant_files: *fable5_quant_files
     allowed_quants: *fable5_allowed_quants
     ple_hf_repo: unsloth/Qwen4-35B-A3B-GGUF
-    ple_file: engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file
+    ple_file: UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf
     ple_allow_patterns:
-      - "engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file"
+      - "UD-Q6_K_XL/Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf"
     weights_gb: 28.41
     engram_gb: 20.27
     estimated_vram_gb: 31.5
@@ -334,9 +334,9 @@ profiles:
     quant_files: *fable5_quant_files
     allowed_quants: *fable5_allowed_quants
     ple_hf_repo: unsloth/Qwen4-35B-A3B-GGUF
-    ple_file: engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file
+    ple_file: UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf
     ple_allow_patterns:
-      - "engram/Qwen4-35B-A3B-engram-Q8_0.gguf_file"
+      - "UD-Q8_K_XL/Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf"
     weights_gb: 36.83
     engram_gb: 20.27
     estimated_vram_gb: 41.0

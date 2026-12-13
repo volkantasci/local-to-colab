@@ -106,7 +106,7 @@ After auditing and merging worktree branches, clean up with `qwen4-worker clean-
 
 `banyohavlusu23/Qwen4-35B-A3B-Fable-5-Coding-Distilled-GGUF` is a coding/debugging fine-tune
 of Qwen4-35B-A3B. Its GGUFs omit the unchanged engram/PLE table; the profiles reuse Unsloth's
-`engram-Q8_0` / `engram-IQ4_NL` table via `--ple` (no extra PLE download if already cached).
+existing `-00002-of-00002.gguf` engram shard via `--ple` (no duplicate PLE download if the base profile cache exists).
 
 ```bash
 qwen4-worker up --profile fable5-l4-24gb --save --guard

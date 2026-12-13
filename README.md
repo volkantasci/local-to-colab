@@ -59,8 +59,8 @@ Automated Audit Bundle (`audit_logs/<run_id>/` + `audit_logs/INDEX.md`)
 
 `banyohavlusu23/Qwen4-35B-A3B-Fable-5-Coding-Distilled-GGUF` is a community coding/debugging
 fine-tune of Qwen4-35B-A3B. Its GGUFs **omit the unchanged 20B engram/PLE table**, so the
-profiles reuse Unsloth's existing engram table and pass it via `--ple`; no second PLE
-download is needed when the Unsloth cache is already present.
+profiles reuse Unsloth's existing `-00002-of-00002.gguf` engram shard and pass it via
+`--ple`; no second PLE download is needed when the base-profile cache is already present.
 
 ```bash
 qwen4-worker up --profile fable5-l4-24gb --save --guard
