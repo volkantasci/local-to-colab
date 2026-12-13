@@ -1217,3 +1217,243 @@ def test_colab_notebook_embeds_idle_timeout_admin_config_and_unassign() -> None:
     assert "/admin/config" in all_src
     assert "CLOUDFLARE_TUNNEL_TOKEN" in all_src
     assert "runtime.unassign()" in all_src
+
+
+def test_resolve_test_execution_plan_host_and_container() -> None:
+    assert dispatch.resolve_test_execution_plan("pytest -q") == ("pytest -q", "container")
+    assert dispatch.resolve_test_execution_plan("pytest -q", test_on_host=True) == ("pytest -q", "host")
+    assert dispatch.resolve_test_execution_plan("", host_test_cmd=".venv/bin/pytest -q") == (
+        ".venv/bin/pytest -q",
+        "host",
+    )
+    assert dispatch.resolve_test_execution_plan("") == ("", "container")
+    with pytest.raises(ValueError, match="Cannot specify both --test-cmd and --host-test-cmd"):
+        dispatch.resolve_test_execution_plan("pytest -q", host_test_cmd=".venv/bin/pytest -q")
+
+
+def test_dispatch_dry_run_sandbox_override_and_host_test_flags(tmp_path: Path) -> None:
+    import subprocess
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "COLAB_PROFILE=pro-a100-40gb\n"
+        "COLAB_API_BASE_URL=https://example.trycloudflare.com\n"
+        "COLAB_API_KEY=qwen4_test_secret_0123456789\n"
+        f"WORKSPACE_DIR={tmp_path}\n",
+        encoding="utf-8",
+    )
+    task_text = "Read README.md and verify the documented CLI commands without editing any files."
+
+    # Default sandbox_mode=container passes explicit --settings sandbox override + --host-test-cmd
+    cp_container = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "dispatch.py"),
+            "--env-file",
+            str(env_file),
+            "--task-name",
+            "dry-container",
+            "--host-test-cmd",
+            ".venv/bin/pytest -q",
+            "--dry-run",
+            "--task",
+            task_text,
+        ],
+        text=True,
+        capture_output=True,
+    )
+    assert cp_container.returncode == 0, cp_container.stderr
+    assert "Sandbox  : container" in cp_container.stdout
+    assert "Test cmd : (host) .venv/bin/pytest -q" in cp_container.stdout
+    assert '--settings {"sandbox":{"enabled":false,"failIfUnavailable":false}}' in cp_container.stdout
+
+    # --sandbox-mode bwrap omits the sandbox override
+    cp_bwrap = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "dispatch.py"),
+            "--env-file",
+            str(env_file),
+            "--task-name",
+            "dry-bwrap",
+            "--sandbox-mode",
+            "bwrap",
+            "--test-cmd",
+            "pytest -q",
+            "--test-on-host",
+            "--dry-run",
+            "--task",
+            task_text,
+        ],
+        text=True,
+        capture_output=True,
+    )
+    assert cp_bwrap.returncode == 0, cp_bwrap.stderr
+    assert "Sandbox  : bwrap" in cp_bwrap.stdout
+    assert "Test cmd : (host) pytest -q" in cp_bwrap.stdout
+    assert "--settings" not in cp_bwrap.stdout
+
+    # Conflicting --test-cmd and --host-test-cmd exits with code 2
+    cp_conflict = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "dispatch.py"),
+            "--env-file",
+            str(env_file),
+            "--test-cmd",
+            "pytest -q",
+            "--host-test-cmd",
+            ".venv/bin/pytest -q",
+            "--dry-run",
+            "--task",
+            task_text,
+        ],
+        text=True,
+        capture_output=True,
+    )
+    assert cp_conflict.returncode == 2
+    assert "Cannot specify both" in cp_conflict.stderr
+
+
+def test_parallel_dispatch_forwards_host_test_and_sandbox_options(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import parallel_dispatch  # noqa: E402
+    import types
+
+    bad_spec = tmp_path / "conflict.yaml"
+    bad_spec.write_text(
+        "tasks:\n"
+        "  - task_name: bad\n"
+        "    test_cmd: pytest -q\n"
+        "    host_test_cmd: .venv/bin/pytest -q\n"
+        "    task: 'Verify the parser module and run unit tests cleanly.'\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="cannot specify both 'test_cmd' and 'host_test_cmd'"):
+        parallel_dispatch.load_batch_spec(bad_spec)
+
+    captured_cmds: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **_kw):
+        captured_cmds.append(cmd)
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(parallel_dispatch.subprocess, "run", _fake_run)
+
+    parallel_dispatch.run_single_task(
+        sys.executable,
+        tmp_path / ".env",
+        {
+            "task_name": "t-host-cmd",
+            "host_test_cmd": ".venv/bin/pytest -q",
+            "task": "Verify tests pass on the host.",
+        },
+        ".",
+        dry_run=True,
+    )
+    assert "--host-test-cmd" in captured_cmds[-1]
+    assert ".venv/bin/pytest -q" in captured_cmds[-1]
+
+    parallel_dispatch.run_single_task(
+        sys.executable,
+        tmp_path / ".env",
+        {
+            "task_name": "t-flag",
+            "test_cmd": ".venv/bin/ruff check .",
+            "task": "Verify lint passes on the host.",
+        },
+        ".",
+        dry_run=True,
+        test_on_host=True,
+        sandbox_mode="container",
+    )
+    assert "--test-cmd" in captured_cmds[-1]
+    assert "--test-on-host" in captured_cmds[-1]
+    assert "--sandbox-mode" in captured_cmds[-1]
+    assert "container" in captured_cmds[-1]
+
+
+def test_render_audit_markdown_includes_runner_and_sandbox_mode() -> None:
+    rep = _make_report("Verified.\nREPORT COMPLETE")
+    rep["sandbox_mode"] = "container"
+    rep["test_execution"] = {
+        "ran": True,
+        "runner": "host",
+        "workdir": "/tmp/project",
+        "command": ".venv/bin/pytest -q",
+        "exit_code": 0,
+        "duration_seconds": 1.25,
+        "output_file": "/audit/test_output.txt",
+    }
+    md = dispatch.render_audit_markdown(rep)
+    assert "**Sandbox:** `container`" in md
+    assert "**Runner:** `host` (`/tmp/project`)" in md
+
+
+def test_colab_provision_retries_transient_503_and_stops_on_exhaustion_or_auth(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+    import colab_remote  # noqa: E402
+
+    assert colab_remote.is_transient_capacity_error(
+        "[colab] Backend returned HTTP 503 while allocating A100. Otherwise, capacity for this runtime may be temporarily unavailable."
+    )
+    assert not colab_remote.is_transient_capacity_error(
+        "ERROR: HTTP 401 Unauthenticated — run OAuth login first."
+    )
+
+    # 1. Transient 503 twice, then succeeds on attempt 3
+    calls = {"n": 0}
+    sleeps: list[float] = []
+
+    def _fake_succeed_third(*_a, **_kw):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            return types.SimpleNamespace(
+                returncode=1,
+                stdout="",
+                stderr="[colab] Backend returned HTTP 503 while allocating A100. capacity for this runtime may be temporarily unavailable.\n",
+            )
+        return types.SimpleNamespace(returncode=0, stdout="[colab] Created session.\n", stderr="")
+
+    monkeypatch.setattr(colab_remote.subprocess, "run", _fake_succeed_third)
+    colab_remote.provision_colab_session(
+        "colab", "oauth2", "qwen4-worker", "A100", False,
+        retries=4, wait_seconds=15.0, max_wait_seconds=45.0, sleep_fn=sleeps.append,
+    )
+    assert calls["n"] == 3
+    assert sleeps == [15.0, 30.0]
+
+    # 2. Exhausting retries raises SystemExit with capacity message
+    sleeps.clear()
+    monkeypatch.setattr(
+        colab_remote.subprocess,
+        "run",
+        lambda *_a, **_kw: types.SimpleNamespace(
+            returncode=1, stdout="", stderr="[colab] Backend returned HTTP 503 while allocating A100.\n"
+        ),
+    )
+    with pytest.raises(SystemExit, match="capacity remained unavailable after 3 attempt"):
+        colab_remote.provision_colab_session(
+            "colab", "oauth2", "qwen4-worker", "A100", False,
+            retries=3, wait_seconds=20.0, max_wait_seconds=30.0, sleep_fn=sleeps.append,
+        )
+    assert sleeps == [20.0, 30.0]
+
+    # 3. Non-transient OAuth error fails immediately without sleeping
+    sleeps.clear()
+    monkeypatch.setattr(
+        colab_remote.subprocess,
+        "run",
+        lambda *_a, **_kw: types.SimpleNamespace(
+            returncode=1, stdout="", stderr="OAuth token expired (HTTP 401 Unauthenticated)\n"
+        ),
+    )
+    with pytest.raises(SystemExit, match="Failed to provision Colab GPU session"):
+        colab_remote.provision_colab_session(
+            "colab", "oauth2", "qwen4-worker", "A100", False,
+            retries=5, wait_seconds=20.0, sleep_fn=sleeps.append,
+        )
+    assert sleeps == []

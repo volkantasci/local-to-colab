@@ -567,15 +567,49 @@ def extract_stream_telemetry(transcript_lines: list[str]) -> dict[str, Any]:
     return fallback
 
 
+# Explicit Claude CLI settings override used under WORKER_SANDBOX_MODE=container (default).
+# Rootless Podman (--userns=keep-id) already enforces filesystem/namespace isolation and blocks
+# nested `bwrap --proc /proc` mounts (`Operation not permitted`), so project `.claude/settings.local.json`
+# `sandbox.enabled: true` / `failIfUnavailable: true` must be explicitly overridden on CLI.
+CONTAINER_SANDBOX_OVERRIDE_JSON = json.dumps(
+    {"sandbox": {"enabled": False, "failIfUnavailable": False}},
+    separators=(",", ":"),
+)
+
+
+def resolve_test_execution_plan(
+    test_cmd: str,
+    host_test_cmd: str = "",
+    test_on_host: bool = False,
+) -> tuple[str, str]:
+    """Resolve effective verification command and execution runner ('container' or 'host')."""
+    c_cmd = (test_cmd or "").strip()
+    h_cmd = (host_test_cmd or "").strip()
+    if c_cmd and h_cmd:
+        raise ValueError(
+            "Cannot specify both --test-cmd and --host-test-cmd. "
+            "Use either --host-test-cmd '<cmd>' OR --test-cmd '<cmd>' --test-on-host."
+        )
+    if h_cmd:
+        return h_cmd, "host"
+    if c_cmd:
+        return c_cmd, ("host" if test_on_host else "container")
+    return "", ("host" if test_on_host else "container")
+
+
 def render_audit_markdown(report: dict[str, Any]) -> str:
     changed = report["changed_files"]
     changed_md = "\n".join(f"- `{f}`" for f in changed) if changed else "- *(none)*"
-    test_block = "Not requested (`--test-cmd` not passed)."
+    test_block = "Not requested (`--test-cmd` / `--host-test-cmd` not passed)."
     if report["test_execution"]["ran"]:
         t = report["test_execution"]
         status_word = "PASSED" if t["exit_code"] == 0 else f"FAILED (exit {t['exit_code']})"
+        runner_label = t.get("runner", "container")
+        runner_cwd = t.get("workdir", "")
+        runner_detail = f"`{runner_label}` (`{runner_cwd}`)" if runner_cwd else f"`{runner_label}`"
         test_block = (
             f"- **Command:** `{t['command']}`\n"
+            f"- **Runner:** {runner_detail}\n"
             f"- **Status:** **{status_word}** (`{t['duration_seconds']:.2f}s`)\n"
             f"- **Output file:** `{t['output_file']}`"
         )
@@ -614,7 +648,7 @@ def render_audit_markdown(report: dict[str, Any]) -> str:
 
 - **Timestamp (UTC):** {report['timestamp_utc']}
 - **Overall Status:** **{report['status']}**
-- **Mode:** `{report.get('mode', 'code')}` | **Target Workdir:** `{report['container_workdir']}`
+- **Mode:** `{report.get('mode', 'code')}` | **Target Workdir:** `{report['container_workdir']}` | **Sandbox:** `{report.get('sandbox_mode', 'container')}`
 - **Model / Profile:** `{report['model']}` (`{report['profile']}`)
 - **Worker Exit Code:** `{report['worker']['exit_code']}` | **Stall Detected:** `{report['worker'].get('stalled', False)}`
 - **Wall-Clock Latency:** `{report['worker']['latency_seconds']:.2f}s`
@@ -664,7 +698,10 @@ def main() -> int:
     parser.add_argument("--mode", choices=("code", "review"), default="code", help="Task mode: 'code' or strict read-only 'review'")
     parser.add_argument("--read-only", action="store_true", help="Shortcut for --mode review (fails hygiene check if repo changes)")
     parser.add_argument("--workdir", default=".", help="Subdirectory relative to /workspace inside container (default: .)")
-    parser.add_argument("--test-cmd", default="", help="Shell command run inside the container after worker finishes (e.g. 'pytest -q sandbox')")
+    parser.add_argument("--test-cmd", default="", help="Shell command run after worker finishes (in container by default; add --test-on-host to run on host)")
+    parser.add_argument("--test-on-host", action="store_true", help="Run --test-cmd on the host in <WORKSPACE_DIR>/<workdir> (uses host .venv/binaries instead of container)")
+    parser.add_argument("--host-test-cmd", default="", help="Shell command run directly on the host in <WORKSPACE_DIR>/<workdir> (shortcut for --test-cmd + --test-on-host)")
+    parser.add_argument("--sandbox-mode", choices=("container", "bwrap"), default=None, help="Claude sandbox policy inside worker: 'container' (default; rootless Podman boundary, disables nested bwrap) or 'bwrap' (honor project bwrap config)")
     parser.add_argument("--timeout", type=int, default=None, help="Hard timeout in seconds (0 = unlimited; default: WORKER_TIMEOUT_SECONDS or 1800)")
     parser.add_argument("--stall-minutes", type=float, default=None, help="Emit STALLED warning after N idle minutes with no transcript growth (0 = disable; default: 10)")
     parser.add_argument("--max-output-tokens", type=int, default=None, help="Max output tokens per turn (default: WORKER_MAX_OUTPUT_TOKENS or 8192)")
@@ -718,6 +755,23 @@ def main() -> int:
         else int(cfg("WORKER_MAX_OUTPUT_TOKENS", "8192"))
     )
     permission_mode = cfg("WORKER_PERMISSION_MODE", "bypassPermissions")
+    sandbox_mode = (args.sandbox_mode or cfg("WORKER_SANDBOX_MODE", "container")).strip().lower()
+    if sandbox_mode not in ("container", "bwrap"):
+        print(
+            f"[dispatch][ERROR] Invalid WORKER_SANDBOX_MODE '{sandbox_mode}'. Expected 'container' or 'bwrap'.",
+            file=sys.stderr,
+        )
+        return 2
+
+    try:
+        effective_test_cmd, test_runner = resolve_test_execution_plan(
+            args.test_cmd,
+            host_test_cmd=args.host_test_cmd,
+            test_on_host=args.test_on_host,
+        )
+    except ValueError as exc:
+        print(f"[dispatch][ERROR] {exc}", file=sys.stderr)
+        return 2
 
     # Resolve container working directory safely inside /workspace
     rel_workdir = Path(args.workdir)
@@ -763,6 +817,8 @@ def main() -> int:
         "--append-system-prompt",
         WORKER_SYSTEM_PROMPT,
     ]
+    if sandbox_mode == "container":
+        claude_cmd.extend(["--settings", CONTAINER_SANDBOX_OVERRIDE_JSON])
     if args.allowed_tools.strip():
         claude_cmd.extend(["--allowed-tools", args.allowed_tools.strip()])
     claude_cmd.append(work_order)
@@ -806,6 +862,9 @@ def main() -> int:
             for tok in podman_cmd
         ]
         print("[dispatch][DRY-RUN] English validation PASSED.")
+        print(f"[dispatch][DRY-RUN] Sandbox  : {sandbox_mode}")
+        if effective_test_cmd:
+            print(f"[dispatch][DRY-RUN] Test cmd : ({test_runner}) {effective_test_cmd}")
         print("[dispatch][DRY-RUN] Command:", " ".join(redacted[:-1]), "<WORK_ORDER>")
         return 0
 
@@ -822,7 +881,7 @@ def main() -> int:
 
     print(f"[dispatch] Run ID     : {run_id}")
     print(f"[dispatch] Mode       : {task_mode} | Workspace: {workspace_dir}")
-    print(f"[dispatch] Container  : {container_name} (workdir={container_workdir})")
+    print(f"[dispatch] Container  : {container_name} (workdir={container_workdir}, sandbox={sandbox_mode})")
     print(f"[dispatch] Endpoint   : {base_url} (model={model}, profile={profile})")
     print(f"[dispatch] Live watch : qwen4-worker watch --run {run_id} --all")
     print(f"[dispatch] Dispatching English work order ({len(work_order)} chars) ...")
@@ -1003,36 +1062,53 @@ def main() -> int:
     added_lines = sum(1 for l in diff_lines if l.startswith("+") and not l.startswith("+++"))
     removed_lines = sum(1 for l in diff_lines if l.startswith("-") and not l.startswith("---"))
 
-    # Optional automated post-task verification tests inside container
+    # Optional automated post-task verification tests (in container or on host)
     test_info: dict[str, Any] = {
         "ran": False,
-        "command": args.test_cmd,
+        "runner": test_runner,
+        "workdir": str(host_target_workdir) if test_runner == "host" else container_workdir,
+        "command": effective_test_cmd,
         "exit_code": None,
         "duration_seconds": 0.0,
         "output_file": "",
     }
     test_output_path: Path | None = None
     test_combined_output = ""
-    if args.test_cmd.strip():
-        print(f"[dispatch] Running verification command inside container: {args.test_cmd}")
-        t_test0 = time.monotonic()
-        t_proc = subprocess.run(
-            ["podman", "exec", "-w", container_workdir, container_name, "bash", "-lc", args.test_cmd],
-            text=True,
-            capture_output=True,
-            timeout=300,
-        )
+    if effective_test_cmd:
+        test_cwd_display = str(host_target_workdir) if test_runner == "host" else container_workdir
+        if test_runner == "host":
+            print(f"[dispatch] Running verification command on host ({host_target_workdir}): {effective_test_cmd}")
+            t_test0 = time.monotonic()
+            t_proc = subprocess.run(
+                ["bash", "-lc", effective_test_cmd],
+                cwd=str(host_target_workdir),
+                text=True,
+                capture_output=True,
+                timeout=300,
+            )
+        else:
+            print(f"[dispatch] Running verification command inside container ({container_workdir}): {effective_test_cmd}")
+            t_test0 = time.monotonic()
+            t_proc = subprocess.run(
+                ["podman", "exec", "-w", container_workdir, container_name, "bash", "-lc", effective_test_cmd],
+                text=True,
+                capture_output=True,
+                timeout=300,
+            )
         test_dur = round(time.monotonic() - t_test0, 2)
         test_combined_output = t_proc.stdout + "\n" + t_proc.stderr
         test_output_path = audit_dir / "test_output.txt"
         test_output_path.write_text(
-            f"$ {args.test_cmd}\n[exit_code={t_proc.returncode}, duration={test_dur}s]\n\n"
+            f"$ {effective_test_cmd}\n"
+            f"[runner={test_runner}, cwd={test_cwd_display}, exit_code={t_proc.returncode}, duration={test_dur}s]\n\n"
             f"=== STDOUT ===\n{t_proc.stdout}\n\n=== STDERR ===\n{t_proc.stderr}\n",
             encoding="utf-8",
         )
         test_info = {
             "ran": True,
-            "command": args.test_cmd,
+            "runner": test_runner,
+            "workdir": test_cwd_display,
+            "command": effective_test_cmd,
             "exit_code": t_proc.returncode,
             "duration_seconds": test_dur,
             "output_file": str(test_output_path),
@@ -1085,6 +1161,7 @@ def main() -> int:
         "model": model,
         "container_name": container_name,
         "container_workdir": container_workdir,
+        "sandbox_mode": sandbox_mode,
         "revision_of": args.revision_of or None,
         "changed_files": changed_files,
         "diff_stats": {
@@ -1150,7 +1227,10 @@ def main() -> int:
     if test_count_shrunk:
         print(f"HYGIENE ALERT : Test declarations shrank ({tests_before} -> {tests_after})!")
     if test_info["ran"]:
-        print(f"Test result   : exit={test_info['exit_code']} ({test_info['duration_seconds']:.2f}s) -> {test_output_path}")
+        print(
+            f"Test result   : exit={test_info['exit_code']} ({test_info['runner']}, "
+            f"{test_info['duration_seconds']:.2f}s) -> {test_output_path}"
+        )
     print(f"Transcript    : {transcript_path} (qwen4-worker watch --run {run_id} --all --no-follow)")
     print(f"Audit report  : {audit_dir / 'audit_report.md'}")
     print(f"Run index     : {AUDIT_ROOT / 'INDEX.md'}")

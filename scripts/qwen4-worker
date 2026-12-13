@@ -280,7 +280,7 @@ Commands (run from ANY project directory):
   down                    Stop and release Colab GPU VM (stops compute billing)
   reconnect [--dry-run]   Refresh a dropped Cloudflare tunnel without restarting the LLM backend
   status                  Show attached workspace, Podman worker, and Colab sessions
-  health                  Check Podman worker + Colab Qwen 4 /health
+  health                  Check Podman worker (tools, sandbox, Claude pre-flight) + Colab Qwen 4 /health
   logs [--container]      Tail remote Colab logs (or local Podman logs with --container)
   watch [--all] [--run]   Watch Qwen 4 worker live transcript (read-only; Ctrl+C stops watch only)
   score <run_id>          Validate score.json against measured checks & generate evaluation.md
@@ -291,8 +291,10 @@ Commands (run from ANY project directory):
   ps                      List currently running worker tasks inside the Podman container
   shell                   Open interactive bash shell inside Podman worker at /workspace
   smoke-test              Run Phase 4 auth, SSE streaming & tool-calling smoke tests
-  dispatch [args...]      Dispatch a strict-English work order (supports --auto-attach)
-  parallel [args...]      Run multiple English work orders concurrently (--spec, --worktrees)
+  dispatch [args...]      Dispatch a strict-English work order (--auto-attach, --test-cmd,
+                          --test-on-host, --host-test-cmd, --sandbox-mode container|bwrap)
+  parallel [args...]      Run multiple English work orders concurrently (--spec, --worktrees,
+                          --test-on-host, --sandbox-mode container|bwrap)
   clean-worktrees [DIR]   Remove temporary .qwen4-worktrees/ created by parallel mode
   merge [BRANCH] [--list] [--no-ff] [--squash] [--delete] [--dry-run] [--repo-dir DIR]
                           Safely merge a qwen4/* worker branch into the current branch.

@@ -39,6 +39,95 @@ sys.path.insert(0, str(SCRIPT_DIR))
 import colab_config  # noqa: E402
 
 
+TRANSIENT_CAPACITY_MARKERS = (
+    "http 503",
+    "temporarily unavailable",
+    "capacity for this runtime",
+    "no backend available",
+    "cannot currently connect to a gpu",
+    "resource exhausted",
+    "http 429",
+    "too many requests",
+    "service unavailable",
+)
+
+NON_RETRYABLE_AUTH_MARKERS = (
+    "unauthenticated",
+    "oauth",
+    "http 401",
+    "http 403",
+    "invalid_grant",
+    "permission denied",
+)
+
+
+def is_transient_capacity_error(output: str) -> bool:
+    """Return True when `colab new` failed due to temporary GPU capacity / 503 / 429 availability."""
+    low = (output or "").lower()
+    if any(m in low for m in NON_RETRYABLE_AUTH_MARKERS):
+        return False
+    return any(m in low for m in TRANSIENT_CAPACITY_MARKERS)
+
+
+def provision_colab_session(
+    colab_bin: str,
+    auth_mode: str,
+    session: str,
+    gpu: str,
+    high_mem: bool,
+    *,
+    retries: int = 5,
+    wait_seconds: float = 20.0,
+    max_wait_seconds: float = 60.0,
+    sleep_fn: Any = time.sleep,
+) -> None:
+    """Provision a Colab GPU runtime, retrying transient HTTP 503 capacity errors with bounded backoff."""
+    attempts = max(1, int(retries))
+    base_wait = max(1.0, float(wait_seconds))
+    new_args = ["new", "-s", session, "--gpu", gpu]
+    if high_mem:
+        new_args.append("--high-mem")
+    cmd = [colab_bin, f"--auth={auth_mode}", *new_args]
+
+    last_rc = 1
+    last_out = ""
+    for attempt in range(1, attempts + 1):
+        suffix = f" (attempt {attempt}/{attempts})" if attempts > 1 else ""
+        print(
+            f"[colab-remote] Provisioning Colab GPU runtime: session={session} gpu={gpu} high_mem={high_mem}{suffix} ...",
+            flush=True,
+        )
+        proc = subprocess.run(cmd, text=True, capture_output=True)
+        if proc.stdout:
+            sys.stdout.write(proc.stdout)
+            sys.stdout.flush()
+        if proc.stderr:
+            sys.stderr.write(proc.stderr)
+            sys.stderr.flush()
+        if proc.returncode == 0:
+            return
+        last_rc = proc.returncode
+        last_out = (proc.stdout or "") + "\n" + (proc.stderr or "")
+        if not is_transient_capacity_error(last_out):
+            raise SystemExit(
+                f"Failed to provision Colab GPU session (exit={last_rc}). "
+                "If unauthenticated, run `colab sessions` once to complete Google OAuth login."
+            )
+        if attempt < attempts:
+            wait = min(base_wait * attempt, max_wait_seconds)
+            print(
+                f"[colab-remote] Temporary Colab {gpu} capacity error (attempt {attempt}/{attempts}); "
+                f"waiting {wait:.0f}s before retry ...",
+                flush=True,
+            )
+            sleep_fn(wait)
+
+    raise SystemExit(
+        f"Colab {gpu} capacity remained unavailable after {attempts} attempt(s) (exit={last_rc}). "
+        "Retry later, raise --provision-retries, or switch accelerator (e.g. `qwen4-worker up --profile pro-l4-24gb`)."
+    )
+
+
 def _run_with_retry(
     cmd: list[str],
     *,
@@ -244,16 +333,25 @@ def cmd_up(args: argparse.Namespace) -> int:
         exists = False
 
     if not exists:
-        new_args = ["new", "-s", session, "--gpu", eff.gpu]
-        if eff.high_mem:
-            new_args.append("--high-mem")
-        print(f"[colab-remote] Provisioning Colab GPU runtime: session={session} gpu={eff.gpu} high_mem={eff.high_mem} ...")
-        proc = subprocess.run([colab_bin, f"--auth={args.auth}", *new_args], text=True)
-        if proc.returncode != 0:
-            raise SystemExit(
-                f"Failed to provision Colab GPU session (exit={proc.returncode}). "
-                "If unauthenticated, run `colab sessions` once to complete Google OAuth login."
-            )
+        provision_retries = (
+            args.provision_retries
+            if args.provision_retries is not None
+            else int(env.get("COLAB_PROVISION_RETRIES", "5") or 5)
+        )
+        provision_wait = (
+            args.provision_wait
+            if args.provision_wait is not None
+            else float(env.get("COLAB_PROVISION_WAIT_SECONDS", "20") or 20)
+        )
+        provision_colab_session(
+            colab_bin,
+            args.auth,
+            session,
+            eff.gpu,
+            eff.high_mem,
+            retries=provision_retries,
+            wait_seconds=provision_wait,
+        )
         # Allow freshly provisioned Jupyter kernel WebSocket (iopub) a moment to stabilize
         time.sleep(3)
     else:
@@ -666,6 +764,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--save", action="store_true", help="Also persist CLI overrides into .env")
     p_up.add_argument("--dry-run", action="store_true", help="Print resolved config + VRAM estimate without starting Colab")
     p_up.add_argument("--recreate", action="store_true", help="Stop and recreate the Colab session from scratch")
+    p_up.add_argument("--provision-retries", type=int, default=None, help="Max attempts on transient Colab 503 GPU capacity errors (default: COLAB_PROVISION_RETRIES or 5)")
+    p_up.add_argument("--provision-wait", type=float, default=None, help="Initial backoff seconds between capacity retries, capped at 60s (default: COLAB_PROVISION_WAIT_SECONDS or 20)")
 
     p_cfg = sub.add_parser("config", help="Show, set, or reset Colab config overrides in .env")
     cfg_sub = p_cfg.add_subparsers(dest="config_action", required=True)

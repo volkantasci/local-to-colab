@@ -53,6 +53,11 @@ def load_batch_spec(spec_path: Path) -> list[dict[str, Any]]:
             raise ValueError(f"Task #{idx + 1} must be an object.")
         if not item.get("task") and not item.get("task_file"):
             raise ValueError(f"Task #{idx + 1} must provide 'task' or 'task_file'.")
+        if item.get("test_cmd") and item.get("host_test_cmd"):
+            raise ValueError(
+                f"Task #{idx + 1} cannot specify both 'test_cmd' and 'host_test_cmd'. "
+                "Use either 'host_test_cmd' or 'test_cmd' + 'test_on_host: true'."
+            )
     return tasks
 
 
@@ -76,6 +81,8 @@ def run_single_task(
     item: dict[str, Any],
     effective_workdir: str,
     dry_run: bool,
+    test_on_host: bool = False,
+    sandbox_mode: str | None = None,
 ) -> dict[str, Any]:
     task_name = str(item.get("task_name") or "worker-task")
     cmd = [
@@ -88,8 +95,19 @@ def run_single_task(
         "--workdir",
         effective_workdir,
     ]
-    if item.get("test_cmd"):
+    if item.get("host_test_cmd"):
+        cmd.extend(["--host-test-cmd", str(item["host_test_cmd"])])
+    elif item.get("test_cmd"):
         cmd.extend(["--test-cmd", str(item["test_cmd"])])
+        if test_on_host or bool(item.get("test_on_host")):
+            cmd.append("--test-on-host")
+    eff_sandbox = item.get("sandbox_mode") or sandbox_mode
+    if eff_sandbox:
+        cmd.extend(["--sandbox-mode", str(eff_sandbox)])
+    if item.get("read_only"):
+        cmd.append("--read-only")
+    elif item.get("mode"):
+        cmd.extend(["--mode", str(item["mode"])])
     if item.get("allowed_tools"):
         cmd.extend(["--allowed-tools", str(item["allowed_tools"])])
     if item.get("timeout"):
@@ -130,6 +148,8 @@ def main() -> int:
     parser.add_argument("--spec", type=Path, required=True, help="YAML/JSON file describing parallel tasks")
     parser.add_argument("--max-workers", type=int, default=2, help="Max concurrent workers (match Colab parallel slots; default: 2)")
     parser.add_argument("--worktrees", action="store_true", help="Isolate each parallel worker in its own git worktree branch")
+    parser.add_argument("--test-on-host", action="store_true", help="Run task test_cmd commands on the host (uses project host .venv instead of container)")
+    parser.add_argument("--sandbox-mode", choices=("container", "bwrap"), default=None, help="Override Claude sandbox mode for all tasks in the batch")
     parser.add_argument("--env-file", type=Path, default=ROOT_DIR / ".env")
     parser.add_argument("--dry-run", action="store_true", help="Validate all tasks in English and print execution plan without running")
     args = parser.parse_args()
@@ -197,7 +217,16 @@ def main() -> int:
     results: list[dict[str, Any]] = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.max_workers)) as pool:
         futs = [
-            pool.submit(run_single_task, python_bin, args.env_file, item, eff_wd, args.dry_run)
+            pool.submit(
+                run_single_task,
+                python_bin,
+                args.env_file,
+                item,
+                eff_wd,
+                args.dry_run,
+                args.test_on_host,
+                args.sandbox_mode,
+            )
             for item, eff_wd in work_items
         ]
         for fut in concurrent.futures.as_completed(futs):

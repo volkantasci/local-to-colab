@@ -12,6 +12,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     bash \
+    bubblewrap \
     ca-certificates \
     curl \
     fd-find \
@@ -25,6 +26,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     python3-venv \
     python3-yaml \
     ripgrep \
+    socat \
     && ln -sf /usr/bin/fdfind /usr/local/bin/fd \
     && rm -rf /var/lib/apt/lists/*
 
@@ -32,8 +34,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN npm install -g @anthropic-ai/claude-code \
     && npm cache clean --force
 
-# Install uv / uvx for fast Python project & tool management inside the worker
+# Install uv / uvx and ruff static binaries for fast Python tooling inside the worker
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
+COPY --from=ghcr.io/astral-sh/ruff:latest /ruff /usr/local/bin/ruff
 
 # Configure git safe.directory globally for rootless UID-mapped workspace mounts
 RUN git config --system --add safe.directory '*'

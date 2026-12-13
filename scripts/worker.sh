@@ -19,6 +19,7 @@ load_env() {
   export WORKSPACE_DIR="${WORKSPACE_DIR:-${ROOT_DIR}}"
   export WORKER_CONTAINER_NAME="${WORKER_CONTAINER_NAME:-qwen4-claude-worker}"
   export WORKER_IMAGE_NAME="${WORKER_IMAGE_NAME:-localhost/local-to-colab-worker:latest}"
+  export WORKER_SANDBOX_MODE="${WORKER_SANDBOX_MODE:-container}"
 }
 
 volume_mount_flag() {
@@ -91,6 +92,7 @@ cmd_up() {
     -e "CLAUDE_CODE_ATTRIBUTION_HEADER=0" \
     -e "DISABLE_TELEMETRY=1" \
     -e "DISABLE_ERROR_REPORTING=1" \
+    -e "WORKER_SANDBOX_MODE=${WORKER_SANDBOX_MODE}" \
     "${WORKER_IMAGE_NAME}" >/dev/null
 
   sleep 1
@@ -143,6 +145,151 @@ cmd_health() {
     local uid_check
     uid_check="$(podman exec "${WORKER_CONTAINER_NAME}" id -u)"
     echo "PASS: Container '${WORKER_CONTAINER_NAME}' running (uid=${uid_check}, claude=${claude_ver})"
+
+    # Pre-flight: verify Python tooling, sandbox policy, and fast Claude CLI startup inside /workspace
+    if ! podman exec -i -e "HEALTH_SANDBOX_MODE=${WORKER_SANDBOX_MODE}" "${WORKER_CONTAINER_NAME}" python3 - <<'PY'; then
+import importlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+failed = False
+sandbox_mode = os.environ.get("HEALTH_SANDBOX_MODE", "container").strip().lower()
+
+# 1. Required Python & CLI tooling (supports repo .claude/hooks/*.py and basic checks)
+py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+missing_tools = []
+tool_versions = [f"python3={py_ver}"]
+for bin_name, ver_args in (("pytest", ["--version"]), ("ruff", ["--version"])):
+    if shutil.which(bin_name) is None:
+        missing_tools.append(bin_name)
+    else:
+        cp = subprocess.run([bin_name, *ver_args], text=True, capture_output=True)
+        first = (cp.stdout or cp.stderr).strip().splitlines()
+        tool_versions.append(f"{bin_name}={first[0]}" if first else f"{bin_name}=ok")
+try:
+    yaml_mod = importlib.import_module("yaml")
+    tool_versions.append(f"pyyaml={getattr(yaml_mod, '__version__', 'ok')}")
+except ImportError:
+    missing_tools.append("pyyaml")
+
+if missing_tools:
+    print(f"FAIL: Worker tooling missing inside container: {', '.join(missing_tools)} (rebuild via ./scripts/worker.sh build)")
+    failed = True
+else:
+    print(f"PASS: Worker tooling ready ({', '.join(tool_versions)})")
+
+# 2. Sandbox binaries & nested bwrap /proc probe
+has_bwrap = shutil.which("bwrap") is not None
+has_socat = shutil.which("socat") is not None
+nested_bwrap_ok = False
+nested_bwrap_err = ""
+if has_bwrap:
+    bp = subprocess.run(
+        ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--unshare-pid", "--", "true"],
+        text=True,
+        capture_output=True,
+    )
+    nested_bwrap_ok = bp.returncode == 0
+    nested_bwrap_err = (bp.stderr or bp.stdout).strip().splitlines()[0] if not nested_bwrap_ok and (bp.stderr or bp.stdout).strip() else ""
+
+if sandbox_mode == "bwrap":
+    if not has_bwrap or not has_socat:
+        print(f"FAIL: WORKER_SANDBOX_MODE=bwrap requires bubblewrap & socat (bwrap={has_bwrap}, socat={has_socat})")
+        failed = True
+    elif not nested_bwrap_ok:
+        print(
+            f"FAIL: WORKER_SANDBOX_MODE=bwrap cannot mount nested /proc inside rootless Podman "
+            f"({nested_bwrap_err or 'Operation not permitted'}). Use WORKER_SANDBOX_MODE=container."
+        )
+        failed = True
+    else:
+        print("PASS: Sandbox policy=bwrap (bwrap + socat installed and nested /proc probe succeeded)")
+else:
+    settings_path = Path(os.environ.get("HOME", "/home/worker")) / ".claude" / "settings.json"
+    user_sbx_disabled = False
+    if settings_path.exists():
+        try:
+            sdata = json.loads(settings_path.read_text(encoding="utf-8"))
+            sbx = sdata.get("sandbox") or {}
+            user_sbx_disabled = (sbx.get("enabled") is False) and (sbx.get("failIfUnavailable") is False)
+        except Exception:
+            user_sbx_disabled = False
+    bwrap_note = "nested bwrap=/proc blocked as expected under rootless Podman" if not nested_bwrap_ok else "nested bwrap=/proc available"
+    if not user_sbx_disabled:
+        print(
+            "WARN: Container ~/.claude/settings.json lacks sandbox override (restart worker via ./scripts/worker.sh restart)"
+        )
+    print(
+        f"PASS: Sandbox policy=container (rootless Podman isolation; bwrap={has_bwrap}, socat={has_socat}; {bwrap_note})"
+    )
+
+# 3. Fast Claude Code CLI startup & sandbox settings pre-flight in /workspace (no Colab API call)
+t0 = time.monotonic()
+probe_settings = {"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:1"}}
+if sandbox_mode != "bwrap":
+    probe_settings["sandbox"] = {"enabled": False, "failIfUnavailable": False}
+cmd = [
+    "claude", "--bare", "-p",
+    "--output-format", "stream-json", "--verbose",
+    "--no-session-persistence",
+    "--permission-mode", "bypassPermissions",
+    "--settings", json.dumps(probe_settings, separators=(",", ":")),
+    "health-probe",
+]
+proc = subprocess.Popen(cmd, cwd="/workspace", stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+init_ev = None
+err_ev = None
+try:
+    assert proc.stdout is not None
+    while time.monotonic() - t0 < 5.0:
+        line = proc.stdout.readline()
+        if not line:
+            break
+        s = line.strip()
+        if not s.startswith("{"):
+            continue
+        try:
+            ev = json.loads(s)
+        except json.JSONDecodeError:
+            continue
+        if ev.get("type") == "system" and ev.get("subtype") == "init":
+            init_ev = ev
+            break
+        if ev.get("type") == "result" and ev.get("is_error"):
+            err_ev = ev
+            break
+finally:
+    proc.terminate()
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+
+elapsed_ms = round((time.monotonic() - t0) * 1000)
+if init_ev:
+    print(
+        f"PASS: Claude CLI pre-flight init OK in {elapsed_ms}ms "
+        f"(cwd={init_ev.get('cwd')}, sandbox_enabled={init_ev.get('sandbox_enabled')})"
+    )
+elif err_ev:
+    reason = err_ev.get("startup_failure_reason") or "startup_error"
+    errs = "; ".join(str(e) for e in (err_ev.get("errors") or []))[:260]
+    print(f"FAIL: Claude CLI pre-flight failed in {elapsed_ms}ms ({reason}): {errs}")
+    failed = True
+else:
+    stderr_txt = (proc.stderr.read() if proc.stderr else "").strip().replace("\n", " ")[:260]
+    print(f"FAIL: Claude CLI pre-flight did not emit init within {elapsed_ms}ms: {stderr_txt or 'no output'}")
+    failed = True
+
+sys.exit(1 if failed else 0)
+PY
+      rc=1
+    fi
   else
     echo "FAIL: Container '${WORKER_CONTAINER_NAME}' is not running. Start with: ./scripts/worker.sh up"
     rc=1

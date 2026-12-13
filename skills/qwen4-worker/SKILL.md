@@ -27,6 +27,7 @@ qwen4-worker attach .
 qwen4-worker up --here
 #    CLI overrides `.env` on the fly (e.g. --profile, --gpu, --quant, --ctx-size, --reasoning, --no-mtp, --save):
 #    qwen4-worker up --here --profile pro-l4-24gb --ctx-size 98304 --reasoning high
+#    Transient HTTP 503 GPU capacity errors automatically retry with bounded backoff (--provision-retries 5 --provision-wait 20).
 #    Interactive Terminal UI / config inspection:
 #    qwen4-worker tui             # interactive Textual TUI
 #    qwen4-worker config show     # inspect effective config + VRAM estimate
@@ -50,6 +51,13 @@ qwen4-worker dispatch \
   --test-cmd "pytest -q" \
   --task "C1. Create module.py implementing ... C2. Add pytest tests in test_module.py and run pytest -q."
 
+# For repos whose host .venv symlinks to host Python (run verification on the host instead of container):
+qwen4-worker dispatch \
+  --task-name "fix-feature" \
+  --host-test-cmd ".venv/bin/ruff check . && .venv/bin/pytest -q" \
+  --task "..."
+# (Equivalent form: --test-cmd ".venv/bin/pytest -q" --test-on-host)
+
 # For strict read-only codebase audits (flags any accidental file edit):
 qwen4-worker dispatch --read-only --task-name "audit-arch" --task "..."
 
@@ -59,11 +67,14 @@ qwen4-worker watch --all
 
 - Use `--task-file path/to/work_order.en.md` for long structured work orders.
 - Pass `--auto-attach` to automatically attach the current git repo root if not yet mounted.
+- **Host vs. Container verification:** `--test-cmd` runs inside the container (which ships `python3`, `pytest`, `ruff`, `pyyaml`, `uv`, `bubblewrap`, `socat`). When a target repo's `.venv/bin/python` symlinks to a host-only interpreter, pass `--host-test-cmd "<cmd>"` (or `--test-cmd "<cmd>" --test-on-host`) so verification executes on the host in `<WORKSPACE_DIR>/<workdir>`.
+- **Sandbox policy (`--sandbox-mode` / `WORKER_SANDBOX_MODE`):** Defaults to `container` — rootless Podman (`--userns=keep-id`) is the isolation boundary and explicitly overrides project `.claude/settings.local.json` `sandbox.enabled` / `failIfUnavailable` because the Linux kernel blocks nested `bwrap --proc /proc` inside rootless containers. Pass `--sandbox-mode bwrap` only on runtimes that permit nested `/proc` mounts.
+- `qwen4-worker health` pre-flights container tooling (`python3`, `pytest`, `ruff`, `pyyaml`), sandbox policy, fast Claude CLI startup in `/workspace`, and remote Colab `/health`.
 - Audit bundles (`audit_report.md`, `changes.diff`, `transcript.jsonl`, `test_output.txt`) and the cumulative run table (`audit_logs/INDEX.md`) are saved under `/home/volkan/Projects/dev/local-to-colab/audit_logs/`.
 
 ## 4. Dispatching Multiple Parallel Workers
 
-When a goal splits cleanly into independent modules/tasks (e.g. 2 slots on `pro-l4-24gb`, up to 4 on `ultra-a100-80gb`), write a YAML batch spec (`tasks:` list with `task_name`, `workdir`, `test_cmd`, `task`) and run:
+When a goal splits cleanly into independent modules/tasks (e.g. 2 slots on `pro-l4-24gb`, up to 4 on `ultra-a100-80gb`), write a YAML batch spec (`tasks:` list with `task_name`, `workdir`, `test_cmd` or `host_test_cmd`, optional `test_on_host: true`, `task`) and run:
 
 ```bash
 # Without worktrees (when tasks edit disjoint directories):
@@ -71,6 +82,9 @@ qwen4-worker parallel --spec /tmp/batch.yaml --max-workers 2
 
 # With isolated git worktrees (recommended for overlapping directories):
 qwen4-worker parallel --spec /tmp/batch.yaml --max-workers 2 --worktrees
+
+# Run all task test_cmd entries on the host (uses project host .venv):
+qwen4-worker parallel --spec /tmp/batch.yaml --max-workers 2 --worktrees --test-on-host
 ```
 
 After auditing and merging worktree branches, clean up with `qwen4-worker clean-worktrees`.
