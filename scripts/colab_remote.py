@@ -298,6 +298,43 @@ def extract_cli_overrides(args: argparse.Namespace) -> dict[str, Any]:
     return ov
 
 
+def run_worker_health_with_retry(*, attempts: int = 6, delay: float = 10.0) -> tuple[bool, str]:
+    """Run `worker.sh health`, retrying briefly while a fresh quick-tunnel DNS record propagates.
+
+    Returns (ok, combined_output). Never raises on a failing health check; callers decide
+    whether to fail the command with a clear hint instead of a traceback.
+    """
+    cmd = [str(ROOT_DIR / "scripts" / "worker.sh"), "health"]
+    last_output = ""
+    for attempt in range(1, max(1, attempts) + 1):
+        proc = subprocess.run(cmd, text=True, capture_output=True)
+        last_output = (proc.stdout or "") + (proc.stderr or "")
+        if proc.returncode == 0:
+            return True, last_output
+        if attempt < attempts:
+            print(
+                f"[colab-remote] Health check not ready (attempt {attempt}/{attempts}); "
+                f"retrying in {delay:.0f}s ...",
+                flush=True,
+            )
+            time.sleep(max(0.0, delay))
+    return False, last_output
+
+
+def print_health_failure_hint(session: str) -> None:
+    print(
+        "\n[colab-remote] Remote Qwen 4 is READY, but the local health check failed.\n"
+        "[colab-remote] This is usually a stale local DNS cache for a newly created quick-tunnel\n"
+        "[colab-remote] hostname, or a temporary tunnel propagation delay. Try:\n"
+        "[colab-remote]     resolvectl flush-caches 2>/dev/null || true\n"
+        "[colab-remote]     qwen4-worker health\n"
+        "[colab-remote]     qwen4-worker reconnect   # if the tunnel itself is dead\n"
+        f"[colab-remote] The Colab session '{session}' remains alive; the guard (if started)\n"
+        "[colab-remote] keeps it warm. Use `qwen4-worker down` to release the GPU.\n",
+        file=sys.stderr,
+    )
+
+
 def cmd_up(args: argparse.Namespace) -> int:
     env_file = Path(args.env_file)
     cli_overrides = extract_cli_overrides(args)
@@ -471,9 +508,6 @@ def cmd_up(args: argparse.Namespace) -> int:
         source="up-ready",
     )
     print(f"\n[colab-remote] Updated {env_file} with live endpoint: {ready_payload['base_url']}")
-    print("[colab-remote] Restarting persistent Podman worker & verifying health ...")
-    subprocess.run([str(ROOT_DIR / "scripts" / "worker.sh"), "restart"], check=True)
-    subprocess.run([str(ROOT_DIR / "scripts" / "worker.sh"), "health"], check=True)
     append_session_event(
         {
             "event": "up.ready",
@@ -483,7 +517,8 @@ def cmd_up(args: argparse.Namespace) -> int:
             "base_url": str(ready_payload.get("base_url", "")),
         }
     )
-    print("\n[colab-remote] Ready! Run `qwen4-worker smoke-test` or dispatch tasks.")
+    print("[colab-remote] Restarting persistent Podman worker & verifying health ...")
+    subprocess.run([str(ROOT_DIR / "scripts" / "worker.sh"), "restart"], check=True)
     if getattr(args, "guard", False):
         start_guard_daemon(
             env_file,
@@ -493,6 +528,15 @@ def cmd_up(args: argparse.Namespace) -> int:
             idle_timeout=eff.idle_timeout_minutes,
             max_hours=float(env.get("COLAB_GUARD_MAX_HOURS", "12") or 12),
         )
+    health_ok, health_output = run_worker_health_with_retry()
+    if not health_ok:
+        print_health_failure_hint(session)
+        if health_output.strip():
+            print("\n--- last health output ---", file=sys.stderr)
+            print(health_output[-3000:], file=sys.stderr)
+        return 1
+    print(health_output)
+    print("\n[colab-remote] Ready! Run `qwen4-worker smoke-test` or dispatch tasks.")
     print("[colab-remote] When finished, release the GPU VM with: qwen4-worker down")
     return 0
 
@@ -1022,11 +1066,14 @@ def cmd_guard(args: argparse.Namespace) -> int:
     exit_code = 0
     try:
         while not stop_requested["flag"]:
+            # Re-read .env every cycle so a reconnect/live config change is picked up
+            # without restarting the guard (notably COLAB_API_BASE_URL after a new tunnel).
+            cycle_env = colab_config.load_env_file(env_file)
             record = guard_cycle(
                 session,
                 args.auth,
                 colab_bin=colab_bin,
-                env=env,
+                env=cycle_env,
                 idle_timeout_minutes=idle_timeout,
                 max_hours=max_hours,
                 started_at=started_at,
@@ -1207,7 +1254,14 @@ def cmd_reconnect(args: argparse.Namespace) -> int:
     print(f"[colab-remote] Updated {env_file} with new endpoint: {new_base_url}")
     print("[colab-remote] Restarting persistent Podman worker & verifying health ...")
     subprocess.run([str(ROOT_DIR / "scripts" / "worker.sh"), "restart"], check=True)
-    subprocess.run([str(ROOT_DIR / "scripts" / "worker.sh"), "health"], check=True)
+    health_ok, health_output = run_worker_health_with_retry()
+    if not health_ok:
+        print_health_failure_hint(session)
+        if health_output.strip():
+            print("\n--- last health output ---", file=sys.stderr)
+            print(health_output[-3000:], file=sys.stderr)
+        return 1
+    print(health_output)
     print("[colab-remote] Tunnel reconnected. Run `qwen4-worker smoke-test` or dispatch tasks.")
     return 0
 

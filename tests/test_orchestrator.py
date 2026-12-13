@@ -1695,3 +1695,53 @@ def test_session_history_never_exposes_execution_code_or_secrets(
     assert events[0]["event_type"] == "execution"
     assert "qwen4_super_secret_key" not in str(events)
     assert "code" not in events[0]
+
+
+def test_worker_health_retry_succeeds_after_transient_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+
+    import colab_remote
+
+    calls = {"n": 0}
+
+    def _fake_run(*_a, **_kw):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            return types.SimpleNamespace(returncode=1, stdout="FAIL: HTTP 000000\n", stderr="")
+        return types.SimpleNamespace(returncode=0, stdout="PASS: Host -> Colab /health HTTP 200\n", stderr="")
+
+    monkeypatch.setattr(colab_remote.subprocess, "run", _fake_run)
+    monkeypatch.setattr(colab_remote.time, "sleep", lambda _seconds: None)
+    ok, output = colab_remote.run_worker_health_with_retry(attempts=4, delay=0)
+    assert ok is True
+    assert calls["n"] == 3
+    assert "HTTP 200" in output
+
+
+def test_worker_health_retry_returns_clear_failure_without_raising(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import types
+
+    import colab_remote
+
+    calls = {"n": 0}
+
+    def _fake_run(*_a, **_kw):
+        calls["n"] += 1
+        return types.SimpleNamespace(returncode=1, stdout="FAIL: HTTP 000000\n", stderr="")
+
+    monkeypatch.setattr(colab_remote.subprocess, "run", _fake_run)
+    monkeypatch.setattr(colab_remote.time, "sleep", lambda _seconds: None)
+    ok, output = colab_remote.run_worker_health_with_retry(attempts=3, delay=0)
+    assert ok is False
+    assert calls["n"] == 3
+    assert "HTTP 000000" in output
+
+    colab_remote.print_health_failure_hint("qwen4-worker")
+    err = capsys.readouterr().err
+    assert "resolvectl flush-caches" in err
+    assert "qwen4-worker reconnect" in err
+    assert "remains alive" in err
