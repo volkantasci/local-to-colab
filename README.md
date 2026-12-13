@@ -85,7 +85,9 @@ qwen4-worker prune --keep 20 [--dry-run]   # delete all but the 20 newest audit 
 # 9. Lifecycle & maintenance
 qwen4-worker merge [BRANCH] [--no-ff|--squash] [--delete] [--dry-run]  # safely merge qwen4/* worker branches
 qwen4-worker reconnect [--dry-run]     # refresh a dropped Cloudflare tunnel without restarting the LLM
-qwen4-worker down                      # stop Colab GPU (also: COLAB_IDLE_TIMEOUT_MINUTES in .env auto-stops
+qwen4-worker config set idle=45 reasoning=high   # saves .env AND hot-reloads live on running Colab (zero downtime)
+qwen4-worker config apply              # push live settings (idle timeout, reasoning) to running Colab without restart
+qwen4-worker down                      # stop Colab GPU (also: COLAB_IDLE_TIMEOUT_MINUTES in .env or TUI [Ctrl+A] auto-stops
                                        # an idle GPU after N minutes with no authorized traffic)
 
 # 10. GitHub Actions CI (.github/workflows/ci.yml) runs syntax checks and the pytest suite on push/PR.

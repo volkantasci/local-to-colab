@@ -1016,3 +1016,168 @@ def test_ci_workflow_and_containerfile_install_uv() -> None:
     containerfile = (ROOT / "container" / "Containerfile").read_text(encoding="utf-8")
     assert "COPY --from=ghcr.io/astral-sh/uv:latest" in containerfile
     assert "/uv /uvx /usr/local/bin/" in containerfile
+
+
+def test_auth_proxy_admin_config_live_hot_reload(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("PROXY_API_KEY", "test_secret_key_0123456789_admin")
+    sys.path.insert(0, str(ROOT / "colab"))
+    import importlib
+    import auth_compat_proxy
+
+    auth_compat_proxy = importlib.reload(auth_compat_proxy)
+    headers = {"Authorization": "Bearer test_secret_key_0123456789_admin"}
+
+    with TestClient(auth_compat_proxy.app) as client:
+        # 1. Unauthenticated requests rejected with 401
+        assert client.get("/admin/config").status_code == 401
+        assert client.post("/admin/config", json={"idle_timeout_minutes": 45}).status_code == 401
+
+        # 2. GET returns current runtime config
+        r_get = client.get("/admin/config", headers=headers)
+        assert r_get.status_code == 200
+        data = r_get.json()
+        assert data["status"] == "ok"
+        assert data["config"]["idle_timeout_minutes"] == 0.0
+
+        # 3. POST atomically hot-reloads idle_timeout_minutes & reasoning_effort live
+        r_post = client.post(
+            "/admin/config",
+            headers=headers,
+            json={"idle_timeout_minutes": 45, "reasoning_effort": "HIGH"},
+        )
+        assert r_post.status_code == 200
+        body = r_post.json()
+        assert set(body["updated"]) == {"idle_timeout_minutes", "reasoning_effort"}
+        assert body["config"]["idle_timeout_minutes"] == 45.0
+        assert body["config"]["reasoning_effort"] == "high"
+        assert auth_compat_proxy.PROXY_IDLE_TIMEOUT_MINUTES == 45.0
+        assert auth_compat_proxy.PROXY_REASONING_EFFORT == "high"
+
+        # 4. Invalid payload rejected with 422 and leaves previous live config untouched (atomic)
+        r_bad = client.post(
+            "/admin/config",
+            headers=headers,
+            json={"idle_timeout_minutes": -5, "reasoning_effort": "low"},
+        )
+        assert r_bad.status_code == 422
+        assert auth_compat_proxy.PROXY_IDLE_TIMEOUT_MINUTES == 45.0
+        assert auth_compat_proxy.PROXY_REASONING_EFFORT == "high"
+
+
+def test_colab_config_idle_timeout_and_apply_live_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import io
+    import json
+    import urllib.request
+    import colab_config
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "COLAB_PROFILE=pro-l4-24gb\n"
+        "COLAB_IDLE_TIMEOUT_MINUTES=30\n"
+        "COLAB_API_BASE_URL=https://replace-with-your-tunnel.trycloudflare.com\n"
+        "COLAB_API_KEY=replace-with-generated-secret-key\n",
+        encoding="utf-8",
+    )
+
+    cfg_env = colab_config.resolve_config(env_path=env_file)
+    assert cfg_env.idle_timeout_minutes == 30
+    assert "--idle-timeout 30" in colab_config.build_cli_preview(cfg_env)
+
+    cfg_cli = colab_config.resolve_config(cli_overrides={"idle_timeout_minutes": 60}, env_path=env_file)
+    assert cfg_cli.idle_timeout_minutes == 60
+
+    # Placeholder endpoint -> clean offline response without raising
+    offline = colab_config.apply_live_config(env_file, cfg_cli)
+    assert offline["ok"] is False
+    assert offline["live"] is False
+
+    # Configured endpoint + mocked HTTP 200 -> live hot-reload succeeds
+    colab_config.upsert_env_vars(
+        env_file,
+        {
+            "COLAB_API_BASE_URL": "https://live-example.trycloudflare.com",
+            "COLAB_API_KEY": "qwen4_live_secret_token_0123456789",
+        },
+    )
+
+    captured: dict[str, str] = {}
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+    def _fake_urlopen(req, timeout=5.0):
+        captured["url"] = req.full_url
+        captured["body"] = req.data.decode("utf-8")
+        return _FakeResp(
+            json.dumps(
+                {
+                    "status": "ok",
+                    "updated": ["idle_timeout_minutes", "reasoning_effort"],
+                    "config": {"idle_timeout_minutes": 60.0, "reasoning_effort": "low"},
+                }
+            ).encode("utf-8")
+        )
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    live = colab_config.apply_live_config(env_file, cfg_cli)
+    assert live["ok"] is True
+    assert live["live"] is True
+    assert captured["url"] == "https://live-example.trycloudflare.com/admin/config"
+    assert json.loads(captured["body"])["idle_timeout_minutes"] == 60
+
+
+@pytest.mark.asyncio
+async def test_colab_tui_idle_timeout_and_apply_live(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("textual")
+    import colab_config
+    import colab_tui
+    from textual.widgets import Select, Static
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "COLAB_PROFILE=pro-l4-24gb\n"
+        "COLAB_API_BASE_URL=https://live-example.trycloudflare.com\n"
+        "COLAB_API_KEY=qwen4_live_secret_token_0123456789\n",
+        encoding="utf-8",
+    )
+
+    pushed: list[tuple[int, str]] = []
+
+    def _fake_apply_live(ep: Path, cfg: colab_config.EffectiveColabConfig, timeout: float = 5.0):
+        pushed.append((cfg.idle_timeout_minutes, cfg.reasoning_effort))
+        return {
+            "ok": True,
+            "live": True,
+            "updated": ["idle_timeout_minutes", "reasoning_effort"],
+            "config": {"idle_timeout_minutes": cfg.idle_timeout_minutes, "reasoning_effort": cfg.reasoning_effort},
+        }
+
+    monkeypatch.setattr(colab_config, "apply_live_config", _fake_apply_live)
+
+    app = colab_tui.Qwen4ConfigApp(env_path=env_file)
+    async with app.run_test(size=(140, 48)) as pilot:
+        app.query_one("#sel-idle-timeout", Select).value = 45
+        app.query_one("#sel-reasoning", Select).value = "high"
+        await pilot.pause()
+
+        await pilot.press("ctrl+a")
+        await pilot.pause()
+
+        saved = colab_config.load_env_file(env_file)
+        assert saved["COLAB_IDLE_TIMEOUT_MINUTES"] == "45"
+        assert saved["COLAB_REASONING_EFFORT"] == "high"
+        assert pushed[-1] == (45, "high")
+        banner = str(app.query_one("#status-banner", Static).render())
+        assert "LIVE" in banner

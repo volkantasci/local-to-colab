@@ -122,7 +122,7 @@ cmd_config() {
       shift
       exec "${PY}" "${ORCH_DIR}/scripts/colab_tui.py" --env-file "${ENV_FILE}" "$@"
       ;;
-    show|set|reset|-h|--help)
+    show|set|reset|apply|-h|--help)
       exec "${PY}" "${ORCH_DIR}/scripts/colab_remote.py" --env-file "${ENV_FILE}" config "$@"
       ;;
     *)
@@ -275,7 +275,7 @@ Commands (run from ANY project directory):
   attach [DIR]            Mount DIR (default: .) into Podman /workspace (~1s, keeps Colab running)
   up [--here] [FLAGS...]  Boot Colab Qwen 4 with CLI overrides (--profile, --gpu, --quant, --ctx-size,
                           --parallel, --reasoning, --no-mtp, --lazy-mode, --cache-kv, --save, --dry-run)
-  config [show|set|reset] Open interactive Terminal UI (no args) or show/set/reset .env config
+  config [show|set|reset|apply] Open TUI (no args) or show/set/reset/live-apply .env config
   tui                     Open interactive Terminal UI configurator directly
   down                    Stop and release Colab GPU VM (stops compute billing)
   reconnect [--dry-run]   Refresh a dropped Cloudflare tunnel without restarting the LLM backend

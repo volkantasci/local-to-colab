@@ -100,11 +100,12 @@ def print_config_table(eff: colab_config.EffectiveColabConfig) -> None:
             ("enable_mtp", f"{eff.enable_mtp} (draft_n_max={eff.mtp_draft_max})"),
             ("reasoning_effort", eff.reasoning_effort),
             ("sampling", f"temp={eff.temp}, top_p={eff.top_p}, top_k={eff.top_k}, presence_penalty={eff.presence_penalty}"),
+            ("idle_timeout", f"{eff.idle_timeout_minutes} min (auto-stop)" if eff.idle_timeout_minutes > 0 else "disabled (0)"),
             ("session", eff.session),
         ]
         source_keys = [
             "profile", "gpu", "use_vllm", "quant", "ctx_size", "parallel", "batch_size",
-            "lazy_mode", "cache_kv", "enable_mtp", "reasoning_effort", "temp", "session",
+            "lazy_mode", "cache_kv", "enable_mtp", "reasoning_effort", "temp", "idle_timeout_minutes", "session",
         ]
         for (label, val), sk in zip(rows, source_keys):
             src = eff.sources.get(sk, "profile")
@@ -149,6 +150,7 @@ def extract_cli_overrides(args: argparse.Namespace) -> dict[str, Any]:
         ("presence_penalty", "presence_penalty"),
         ("use_vllm", "use_vllm"),
         ("session", "session"),
+        ("idle_timeout", "idle_timeout_minutes"),
     ]
     for attr, key in mapping:
         val = getattr(args, attr, None)
@@ -253,9 +255,12 @@ def cmd_up(args: argparse.Namespace) -> int:
     }
     if os.environ.get("HF_TOKEN"):
         remote_env["HF_TOKEN"] = os.environ["HF_TOKEN"]
-    idle_timeout = env.get("COLAB_IDLE_TIMEOUT_MINUTES", "").strip()
-    if idle_timeout:
-        remote_env["COLAB_IDLE_TIMEOUT_MINUTES"] = idle_timeout
+    if eff.idle_timeout_minutes > 0:
+        remote_env["COLAB_IDLE_TIMEOUT_MINUTES"] = str(eff.idle_timeout_minutes)
+    else:
+        idle_timeout = env.get("COLAB_IDLE_TIMEOUT_MINUTES", "").strip()
+        if idle_timeout:
+            remote_env["COLAB_IDLE_TIMEOUT_MINUTES"] = idle_timeout
     if env.get("CLOUDFLARE_TUNNEL_TOKEN") and env.get("CLOUDFLARE_TUNNEL_URL"):
         remote_env["CLOUDFLARE_TUNNEL_TOKEN"] = env["CLOUDFLARE_TUNNEL_TOKEN"]
         remote_env["CLOUDFLARE_TUNNEL_URL"] = env["CLOUDFLARE_TUNNEL_URL"]
@@ -314,6 +319,19 @@ def cmd_config(args: argparse.Namespace) -> int:
         print_config_table(eff)
         return 0
 
+    if action == "apply":
+        eff = colab_config.resolve_config(env_path=env_file, profiles_path=PROFILES_FILE)
+        res = colab_config.apply_live_config(env_file, eff)
+        if res["ok"]:
+            idle_label = f"{eff.idle_timeout_minutes} min" if eff.idle_timeout_minutes > 0 else "disabled"
+            print(
+                f"[colab-config] Applied LIVE to running Colab proxy (zero downtime): "
+                f"idle_timeout={idle_label}, reasoning_effort={eff.reasoning_effort}"
+            )
+            return 0
+        print(f"[colab-config] Could not apply live (Colab offline or unreachable): {res['reason']}", file=sys.stderr)
+        return 1
+
     if action == "reset":
         colab_config.reset_env_overrides(env_file, profile=args.profile or None)
         eff = colab_config.resolve_config(env_path=env_file, profiles_path=PROFILES_FILE)
@@ -348,6 +366,9 @@ def cmd_config(args: argparse.Namespace) -> int:
             "presence_penalty": "COLAB_PRESENCE_PENALTY",
             "use_vllm": "COLAB_USE_VLLM",
             "session": "COLAB_SESSION",
+            "idle": "COLAB_IDLE_TIMEOUT_MINUTES",
+            "idle_timeout": "COLAB_IDLE_TIMEOUT_MINUTES",
+            "idle_timeout_minutes": "COLAB_IDLE_TIMEOUT_MINUTES",
         }
         for pair in args.pairs:
             if "=" not in pair:
@@ -372,6 +393,10 @@ def cmd_config(args: argparse.Namespace) -> int:
         eff = colab_config.resolve_config(env_dict=merged_env, profiles_path=PROFILES_FILE)
         colab_config.upsert_env_vars(env_file, updates)
         print(f"[colab-config] Updated {env_file}: {', '.join(f'{k}={v}' for k, v in updates.items())}")
+        if {"COLAB_IDLE_TIMEOUT_MINUTES", "COLAB_REASONING_EFFORT"} & set(updates.keys()):
+            live_res = colab_config.apply_live_config(env_file, eff)
+            if live_res["ok"]:
+                print("[colab-config] Also applied LIVE to running Colab proxy (zero downtime).")
         print_config_table(eff)
         return 0
 
@@ -578,6 +603,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--presence-penalty", type=float, default=None, help="Sampling presence penalty (-2.0 to 2.0)")
     p_up.add_argument("--use-vllm", dest="use_vllm", action="store_true", default=None, help="Use vLLM FP8 backend (A100 80GB / H100)")
     p_up.add_argument("--no-vllm", dest="use_vllm", action="store_false", help="Use llama-server GGUF backend")
+    p_up.add_argument("--idle-timeout", dest="idle_timeout", type=int, default=None, help="Auto-stop proxy after N idle minutes (0 = disabled)")
     p_up.add_argument("--save", action="store_true", help="Also persist CLI overrides into .env")
     p_up.add_argument("--dry-run", action="store_true", help="Print resolved config + VRAM estimate without starting Colab")
     p_up.add_argument("--recreate", action="store_true", help="Stop and recreate the Colab session from scratch")
@@ -589,6 +615,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_set.add_argument("pairs", nargs="+", help="Assignments like profile=pro-l4-24gb ctx=98304 reasoning=low mtp=1")
     p_reset = cfg_sub.add_parser("reset", help="Reset Colab overrides in .env back to profile defaults")
     p_reset.add_argument("--profile", choices=("free-t4-16gb", "pro-l4-24gb", "pro-a100-40gb", "ultra-a100-80gb"), default="")
+    cfg_sub.add_parser("apply", help="Push live-updatable settings (idle timeout, reasoning) to running Colab without restart")
 
     sub.add_parser("status", help="Show active Colab sessions and worker health")
     p_logs = sub.add_parser("logs", help="Tail remote Colab inference/proxy/tunnel logs")

@@ -115,6 +115,86 @@ if not PROXY_API_KEY or len(PROXY_API_KEY) < 16:
 
 _client: httpx.AsyncClient | None = None
 
+ALLOWED_RUNTIME_REASONING_EFFORTS = ("low", "high", "xhigh", "off", "auto")
+
+
+def get_runtime_config() -> dict[str, Any]:
+    """Snapshot of the hot-reloadable runtime configuration knobs."""
+    return {
+        "idle_timeout_minutes": PROXY_IDLE_TIMEOUT_MINUTES,
+        "reasoning_effort": PROXY_REASONING_EFFORT,
+        "auto_prune_overflow": PROXY_AUTO_PRUNE_OVERFLOW,
+        "max_output_tokens": PROXY_MAX_OUTPUT_TOKENS,
+    }
+
+
+def update_runtime_config(updates: dict[str, Any]) -> tuple[list[str], dict[str, Any]]:
+    """
+    Validate a dict of runtime config updates and atomically apply them to the module-level
+    globals (all-or-nothing: nothing is applied if any key is invalid).
+
+    Supported keys:
+      - 'idle_timeout_minutes': float/int >= 0 (also resets the idle countdown via touch_activity()
+        so enabling/shortening the timeout never kills the proxy instantly).
+      - 'reasoning_effort': one of low/high/xhigh/off/auto (case-insensitive, stripped).
+      - 'auto_prune_overflow': bool.
+      - 'max_output_tokens': int >= 256 (bool rejected).
+
+    Returns (updated_keys, get_runtime_config()). Raises ValueError on any invalid input.
+    """
+    global PROXY_IDLE_TIMEOUT_MINUTES, PROXY_REASONING_EFFORT
+    global PROXY_AUTO_PRUNE_OVERFLOW, PROXY_MAX_OUTPUT_TOKENS
+
+    if not isinstance(updates, dict):
+        raise ValueError("Config updates must be provided as a JSON object.")
+
+    # --- Pass 1: strict validation (no mutation yet -> atomic all-or-nothing apply) ---
+    staged: dict[str, Any] = {}
+    for key, value in updates.items():
+        if key == "idle_timeout_minutes":
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError(f"idle_timeout_minutes must be a number >= 0, got {value!r}")
+            if float(value) < 0:
+                raise ValueError(f"idle_timeout_minutes must be >= 0, got {value!r}")
+            staged[key] = float(value)
+        elif key == "reasoning_effort":
+            if not isinstance(value, str):
+                raise ValueError(f"reasoning_effort must be a string, got {value!r}")
+            normalized = value.strip().lower()
+            if normalized not in ALLOWED_RUNTIME_REASONING_EFFORTS:
+                raise ValueError(
+                    f"Invalid reasoning_effort {value!r}. Choose from: {', '.join(ALLOWED_RUNTIME_REASONING_EFFORTS)}"
+                )
+            staged[key] = normalized
+        elif key == "auto_prune_overflow":
+            if not isinstance(value, bool):
+                raise ValueError(f"auto_prune_overflow must be a boolean, got {value!r}")
+            staged[key] = value
+        elif key == "max_output_tokens":
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError(f"max_output_tokens must be an integer >= 256, got {value!r}")
+            if value < 256:
+                raise ValueError(f"max_output_tokens must be >= 256, got {value!r}")
+            staged[key] = value
+        else:
+            raise ValueError(f"Unknown config key {key!r}. Allowed keys: idle_timeout_minutes, reasoning_effort, auto_prune_overflow, max_output_tokens")
+
+    # --- Pass 2: atomic apply ---
+    updated_keys: list[str] = []
+    for key, value in staged.items():
+        if key == "idle_timeout_minutes":
+            PROXY_IDLE_TIMEOUT_MINUTES = value
+            # Fresh idle countdown so enabling/shortening the timeout live never terminates instantly.
+            touch_activity()
+        elif key == "reasoning_effort":
+            PROXY_REASONING_EFFORT = value
+        elif key == "auto_prune_overflow":
+            PROXY_AUTO_PRUNE_OVERFLOW = value
+        elif key == "max_output_tokens":
+            PROXY_MAX_OUTPUT_TOKENS = value
+        updated_keys.append(key)
+    return updated_keys, get_runtime_config()
+
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
@@ -134,20 +214,24 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         ACTIVE_PROFILE,
         ACTIVE_ENGINE,
     )
+    # The lightweight 30-second idle watchdog ALWAYS runs, even when the timeout starts at 0,
+    # so idle_timeout_minutes can be enabled live at runtime via POST /admin/config without
+    # restarting the proxy or the LLM backend.
+    idle_watchdog_task = asyncio.create_task(_idle_watchdog_loop())
     if PROXY_IDLE_TIMEOUT_MINUTES > 0:
         logger.info("Idle auto-shutdown enabled: %s minutes", PROXY_IDLE_TIMEOUT_MINUTES)
-        idle_watchdog_task = asyncio.create_task(_idle_watchdog_loop())
     else:
-        idle_watchdog_task = None
+        logger.info(
+            "Idle auto-shutdown disabled at startup (watchdog armed; enable live via POST /admin/config)"
+        )
     try:
         yield
     finally:
-        if idle_watchdog_task is not None:
-            idle_watchdog_task.cancel()
-            try:
-                await idle_watchdog_task
-            except (asyncio.CancelledError, Exception):
-                pass
+        idle_watchdog_task.cancel()
+        try:
+            await idle_watchdog_task
+        except (asyncio.CancelledError, Exception):
+            pass
         if _client is not None:
             await _client.aclose()
 
@@ -625,6 +709,63 @@ async def anthropic_messages(request: Request) -> Response:
         status_code=upstream_resp.status_code,
         headers=_filter_response_headers(upstream_resp.headers),
         media_type=upstream_resp.headers.get("content-type", "application/json"),
+    )
+
+
+@app.get("/admin/config")
+async def admin_get_config(request: Request) -> Response:
+    """Read-only view of the hot-reloadable runtime config (does NOT count as activity)."""
+    if not _is_authorized(request):
+        return _unauthorized_response()
+
+    return JSONResponse(
+        content={
+            "status": "ok",
+            "config": get_runtime_config(),
+            "idle_seconds": round(idle_seconds(), 1),
+        }
+    )
+
+
+@app.post("/admin/config")
+async def admin_update_config(request: Request) -> Response:
+    """Zero-downtime runtime config hot-reload (idle timeout, reasoning effort, pruning, max tokens)."""
+    if not _is_authorized(request):
+        return _unauthorized_response()
+
+    raw_body = await request.body()
+    try:
+        body = json.loads(raw_body)
+    except json.JSONDecodeError:
+        return JSONResponse(
+            status_code=400,
+            content={"type": "error", "error": {"type": "invalid_request_error", "message": "Invalid JSON body"}},
+        )
+    if not isinstance(body, dict):
+        return JSONResponse(
+            status_code=400,
+            content={"type": "error", "error": {"type": "invalid_request_error", "message": "Config body must be a JSON object"}},
+        )
+
+    try:
+        updated_keys, cfg = update_runtime_config(body)
+    except ValueError as exc:
+        return JSONResponse(
+            status_code=422,
+            content={"type": "error", "error": {"type": "invalid_request_error", "message": str(exc)}},
+        )
+
+    logger.info(
+        "Runtime config hot-reloaded via POST /admin/config: %s",
+        ", ".join(f"{k}={cfg[k]!r}" for k in updated_keys) or "(no keys)",
+    )
+    return JSONResponse(
+        content={
+            "status": "ok",
+            "updated": updated_keys,
+            "config": cfg,
+            "idle_seconds": round(idle_seconds(), 1),
+        }
     )
 
 

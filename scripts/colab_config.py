@@ -10,7 +10,10 @@ Precedence (highest -> lowest):
 
 from __future__ import annotations
 
+import json
 import re
+import urllib.error
+import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -78,6 +81,7 @@ OVERRIDE_ENV_KEYS = (
     "COLAB_PRESENCE_PENALTY",
     "COLAB_USE_VLLM",
     "COLAB_SESSION",
+    "COLAB_IDLE_TIMEOUT_MINUTES",
 )
 
 
@@ -102,6 +106,7 @@ class EffectiveColabConfig:
     presence_penalty: float
     use_vllm: bool
     session: str = "qwen4-worker"
+    idle_timeout_minutes: int = 0
     engram_in_vram: bool = False
     sources: dict[str, str] = field(default_factory=dict)
 
@@ -126,6 +131,7 @@ class EffectiveColabConfig:
             "COLAB_PRESENCE_PENALTY": str(self.presence_penalty),
             "COLAB_USE_VLLM": "1" if self.use_vllm else "0",
             "COLAB_SESSION": self.session,
+            "COLAB_IDLE_TIMEOUT_MINUTES": str(self.idle_timeout_minutes),
         }
 
 
@@ -272,6 +278,8 @@ def resolve_config(
     presence_penalty = float(pick("presence_penalty", "COLAB_PRESENCE_PENALTY", sampling["presence_penalty"]))
     use_vllm = _parse_bool(pick("use_vllm", "COLAB_USE_VLLM", False, tied_to_profile=True))
     session = str(pick("session", "COLAB_SESSION", "qwen4-worker"))
+    raw_idle = pick("idle_timeout_minutes", "COLAB_IDLE_TIMEOUT_MINUTES", 0)
+    idle_timeout_minutes = max(0, int(round(float(raw_idle))))
 
     engram_in_vram = len(prof.get("override_tensors", [])) == 0 and (gpu in ("H100",) or (gpu == "A100" and high_mem))
 
@@ -295,6 +303,7 @@ def resolve_config(
         presence_penalty=presence_penalty,
         use_vllm=use_vllm,
         session=session,
+        idle_timeout_minutes=idle_timeout_minutes,
         engram_in_vram=engram_in_vram,
         sources=sources,
     )
@@ -331,6 +340,8 @@ def validate_config(cfg: EffectiveColabConfig) -> None:
         raise ValueError(f"top_k must be >= 0, got {cfg.top_k}")
     if not (-2.0 <= cfg.presence_penalty <= 2.0):
         raise ValueError(f"presence_penalty must be in [-2.0, 2.0], got {cfg.presence_penalty}")
+    if cfg.idle_timeout_minutes < 0:
+        raise ValueError(f"idle_timeout_minutes must be >= 0, got {cfg.idle_timeout_minutes}")
 
 
 def estimate_vram_and_speed(cfg: EffectiveColabConfig) -> dict[str, Any]:
@@ -519,6 +530,7 @@ def auto_fix_config(cfg: EffectiveColabConfig) -> tuple[EffectiveColabConfig, li
             "presence_penalty": cfg.presence_penalty,
             "use_vllm": use_vllm,
             "session": session,
+            "idle_timeout_minutes": max(0, int(cfg.idle_timeout_minutes)),
         },
         env_dict={},
     )
@@ -576,4 +588,64 @@ def build_cli_preview(cfg: EffectiveColabConfig) -> str:
         parts.extend(["--presence-penalty", str(cfg.presence_penalty)])
     if cfg.session != "qwen4-worker":
         parts.extend(["--session", cfg.session])
+    if cfg.idle_timeout_minutes > 0:
+        parts.extend(["--idle-timeout", str(cfg.idle_timeout_minutes)])
     return " ".join(parts)
+
+
+def apply_live_config(
+    env_path: Path,
+    cfg: EffectiveColabConfig,
+    *,
+    timeout: float = 5.0,
+) -> dict[str, Any]:
+    """
+    Push hot-reloadable runtime settings (`idle_timeout_minutes`, `reasoning_effort`)
+    directly to a running Colab auth proxy via `POST /admin/config` without restarting
+    the LLM backend or stopping the GPU VM.
+
+    Never raises: returns a structured dict with `ok`, `live`, and either `updated`/`config`
+    or `reason`.
+    """
+    env = load_env_file(env_path)
+    base_url = env.get("COLAB_API_BASE_URL", "").strip().rstrip("/")
+    api_key = env.get("COLAB_API_KEY", "").strip()
+    if not base_url or "replace-with" in base_url or not api_key or "replace-with" in api_key:
+        return {"ok": False, "live": False, "reason": "No live Colab endpoint configured in .env"}
+
+    payload = json.dumps(
+        {
+            "idle_timeout_minutes": int(cfg.idle_timeout_minutes),
+            "reasoning_effort": str(cfg.reasoning_effort),
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        f"{base_url}/admin/config",
+        data=payload,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "User-Agent": "qwen4-worker-live-config/1.0",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            data = json.loads(raw) if raw.strip() else {}
+            return {
+                "ok": True,
+                "live": True,
+                "updated": data.get("updated", []),
+                "config": data.get("config", {}),
+                "idle_seconds": data.get("idle_seconds"),
+            }
+    except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", errors="ignore").strip()[:200]
+        except Exception:
+            pass
+        return {"ok": False, "live": False, "reason": f"HTTP {exc.code}: {detail or exc.reason}"}
+    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as exc:
+        return {"ok": False, "live": False, "reason": str(exc)}

@@ -123,6 +123,16 @@ PENALTY_OPTIONS: list[tuple[str, str]] = [
     ("1.5 (non-thinking)", "1.5"),
 ]
 
+IDLE_TIMEOUT_OPTIONS: list[tuple[str, int]] = [
+    ("0 min   — Disabled (manual stop)", 0),
+    ("15 min  — Aggressive auto-stop", 15),
+    ("30 min  — Standard auto-stop", 30),
+    ("45 min  ★ Recommended auto-stop", 45),
+    ("60 min  — 1 hour idle limit", 60),
+    ("90 min  — Long session", 90),
+    ("120 min — 2 hour idle limit", 120),
+]
+
 
 def _quant_options() -> list[tuple[str, str]]:
     return [
@@ -375,6 +385,7 @@ class Qwen4ConfigApp(App[str | None]):
 
     BINDINGS = [
         Binding("ctrl+s", "save_config", "Save .env", show=True),
+        Binding("ctrl+a", "apply_live", "Apply Live", show=True),
         Binding("ctrl+u", "save_and_launch", "Save & Launch", show=True),
         Binding("ctrl+f", "auto_fix", "Auto-Fix Safe", show=True),
         Binding("ctrl+r", "reset_profile", "Reset", show=True),
@@ -472,7 +483,7 @@ class Qwen4ConfigApp(App[str | None]):
                     )
 
                 right = Vertical(classes="cfg-card", id="right-pane")
-                right.border_title = "2. Speed, Reasoning & Engine"
+                right.border_title = "2. Speed, Reasoning & Live Controls"
                 with right:
                     with Horizontal(classes="switch-row"):
                         yield Label("Built-in MTP Speculative Decoding (~1.7x tok/s)")
@@ -488,7 +499,7 @@ class Qwen4ConfigApp(App[str | None]):
                                 allow_blank=False,
                             )
                         with Vertical(classes="two-col-item"):
-                            yield Label("Reasoning Effort", classes="field-label")
+                            yield Label("Reasoning Effort (Live ★)", classes="field-label")
                             yield Select(
                                 REASONING_OPTIONS,
                                 value=_nearest_option(self.cfg.reasoning_effort, REASONING_OPTIONS),
@@ -536,14 +547,24 @@ class Qwen4ConfigApp(App[str | None]):
                                 allow_blank=False,
                             )
 
-                    yield Label("Colab Session Name (letters, digits, - and _)", classes="field-label")
-                    yield Input(
-                        value=self.cfg.session,
-                        placeholder="qwen4-worker",
-                        restrict=r"[A-Za-z0-9_-]*",
-                        max_length=40,
-                        id="in-session",
-                    )
+                    with Horizontal(classes="two-col"):
+                        with Vertical(classes="two-col-item"):
+                            yield Label("Idle Auto-Shutdown (Live ★)", classes="field-label")
+                            yield Select(
+                                IDLE_TIMEOUT_OPTIONS,
+                                value=_nearest_option(self.cfg.idle_timeout_minutes, IDLE_TIMEOUT_OPTIONS),
+                                id="sel-idle-timeout",
+                                allow_blank=False,
+                            )
+                        with Vertical(classes="two-col-item"):
+                            yield Label("Colab Session Name", classes="field-label")
+                            yield Input(
+                                value=self.cfg.session,
+                                placeholder="qwen4-worker",
+                                restrict=r"[A-Za-z0-9_-]*",
+                                max_length=40,
+                                id="in-session",
+                            )
 
         with Vertical(id="bottom-dock"):
             cli_box = Static("", id="cli-box")
@@ -554,8 +575,9 @@ class Qwen4ConfigApp(App[str | None]):
 
             with Horizontal(id="actions-dock"):
                 yield Button("Save .env [Ctrl+S]", variant="primary", id="btn-save")
-                yield Button("▶ Save & Launch Colab [Ctrl+U]", variant="success", id="btn-launch")
-                yield Button("Auto-Fix Safe [Ctrl+F]", variant="warning", id="btn-autofix")
+                yield Button("⚡ Apply Live [Ctrl+A]", variant="primary", id="btn-apply-live")
+                yield Button("▶ Save & Launch [Ctrl+U]", variant="success", id="btn-launch")
+                yield Button("Auto-Fix [Ctrl+F]", variant="warning", id="btn-autofix")
                 yield Button("Reset [Ctrl+R]", variant="default", id="btn-reset")
                 yield Button("Quit [Q]", variant="error", id="btn-quit")
         yield Footer()
@@ -593,6 +615,9 @@ class Qwen4ConfigApp(App[str | None]):
             self.query_one("#sel-ubatch", Select).value = _nearest_option(cfg.ubatch_size, UBATCH_OPTIONS)
             self.query_one("#sel-temp", Select).value = _nearest_float_str(cfg.temp, TEMP_OPTIONS)
             self.query_one("#sel-pp", Select).value = _nearest_float_str(cfg.presence_penalty, PENALTY_OPTIONS)
+            self.query_one("#sel-idle-timeout", Select).value = _nearest_option(
+                cfg.idle_timeout_minutes, IDLE_TIMEOUT_OPTIONS
+            )
             self.query_one("#in-session", Input).value = cfg.session
             self.cfg = cfg
         finally:
@@ -613,6 +638,7 @@ class Qwen4ConfigApp(App[str | None]):
             env_dict={"COLAB_PROFILE": profile},
         )
         fresh.session = self._sanitized_session()
+        fresh.idle_timeout_minutes = int(self.query_one("#sel-idle-timeout", Select).value)
         self._apply_cfg_to_widgets(fresh)
         label = f"{gpu_target} ({'vLLM FP8' if use_vllm else fresh.quant})"
         self._set_banner(f"✓ Preset applied: {label}. Press Ctrl+S to save or Ctrl+U to launch.", level="ok")
@@ -700,6 +726,7 @@ class Qwen4ConfigApp(App[str | None]):
                 "presence_penalty": float(str(self.query_one("#sel-pp", Select).value)),
                 "use_vllm": use_vllm,
                 "session": self._sanitized_session(),
+                "idle_timeout_minutes": int(self.query_one("#sel-idle-timeout", Select).value),
             },
             env_path=self.env_path,
         )
@@ -749,10 +776,11 @@ class Qwen4ConfigApp(App[str | None]):
         engine_name = "vLLM FP8" if self.cfg.use_vllm else f"llama-server · {self.cfg.quant}"
         mtp_badge = "N/A" if self.cfg.use_vllm else (f"ON ({self.cfg.mtp_draft_max})" if self.cfg.enable_mtp else "OFF")
         ctx_k = self.cfg.ctx_size // 1024
+        idle_badge = f"{self.cfg.idle_timeout_minutes}m" if self.cfg.idle_timeout_minutes > 0 else "OFF"
         self.query_one("#speed-headline", Static).update(f"Est. Speed: {est['est_tps_range']}  ·  {ctx_k}K Unified KV")
         self.query_one("#speed-meta", Static).update(
             f"Engine: {engine_name}\n"
-            f"MTP: {mtp_badge}  ·  Reasoning: {self.cfg.reasoning_effort.upper()}  ·  Slots: {self.cfg.parallel}"
+            f"MTP: {mtp_badge}  ·  Reasoning: {self.cfg.reasoning_effort.upper()}  ·  Slots: {self.cfg.parallel}  ·  Auto-Stop: {idle_badge}"
         )
 
         self.query_one("#cli-box", Static).update(f"$ {colab_config.build_cli_preview(self.cfg)}")
@@ -824,7 +852,7 @@ class Qwen4ConfigApp(App[str | None]):
         self._set_banner(f"✓ Auto-Fixed: {summary}", level="ok")
         self.notify(f"Auto-Fixed {len(fixes)} setting(s): {summary}", timeout=5)
 
-    def _save_to_env(self, *, require_safe: bool = False) -> bool:
+    def _save_to_env(self, *, require_safe: bool = False, try_live: bool = False) -> bool:
         self._refresh_dashboard()
         if require_safe and not self._is_launch_safe:
             msg = "Launch blocked: VRAM/RAM hazard detected. Press Ctrl+F (Auto-Fix) first!"
@@ -842,16 +870,46 @@ class Qwen4ConfigApp(App[str | None]):
             return True
 
         colab_config.upsert_env_vars(self.env_path, self.cfg.to_env_overrides())
-        msg = f"Saved to {self.env_path} ({self.cfg.profile} · {self.cfg.quant} · {self.cfg.ctx_size // 1024}K)"
+        idle_label = f"{self.cfg.idle_timeout_minutes}m" if self.cfg.idle_timeout_minutes > 0 else "OFF"
+        if try_live:
+            live_res = colab_config.apply_live_config(self.env_path, self.cfg, timeout=2.0)
+            if live_res.get("ok"):
+                msg = (
+                    f"Saved .env & Applied LIVE (zero downtime): "
+                    f"idle={idle_label} · reasoning={self.cfg.reasoning_effort}"
+                )
+                self._set_banner(f"✓ {msg}", level="ok")
+                self.notify(msg, timeout=4)
+                return True
+
+        msg = f"Saved to {self.env_path} ({self.cfg.profile} · {self.cfg.quant} · {self.cfg.ctx_size // 1024}K · idle={idle_label})"
         self._set_banner(f"✓ {msg}", level="ok")
         self.notify(msg, timeout=3)
         return True
 
     def action_save_config(self) -> None:
-        self._save_to_env(require_safe=False)
+        self._save_to_env(require_safe=False, try_live=True)
+
+    def action_apply_live(self) -> None:
+        self._refresh_dashboard()
+        colab_config.upsert_env_vars(self.env_path, self.cfg.to_env_overrides())
+        live_res = colab_config.apply_live_config(self.env_path, self.cfg, timeout=5.0)
+        idle_label = f"{self.cfg.idle_timeout_minutes}m" if self.cfg.idle_timeout_minutes > 0 else "OFF"
+        if live_res.get("ok"):
+            msg = (
+                f"Applied LIVE to running Colab (no restart): "
+                f"idle={idle_label} · reasoning={self.cfg.reasoning_effort}"
+            )
+            self._set_banner(f"⚡ {msg}", level="ok")
+            self.notify(msg, timeout=4)
+        else:
+            reason = live_res.get("reason", "unreachable")
+            msg = f"Saved .env · Colab offline (will apply on next launch): {reason}"
+            self._set_banner(f"▲ {msg}", level="warn")
+            self.notify(msg, severity="warning", timeout=5)
 
     def action_save_and_launch(self) -> None:
-        if self._save_to_env(require_safe=True):
+        if self._save_to_env(require_safe=True, try_live=False):
             self.exit("launch")
 
     def action_reset_profile(self) -> None:
@@ -867,6 +925,10 @@ class Qwen4ConfigApp(App[str | None]):
     @on(Button.Pressed, "#btn-save")
     def _btn_save(self) -> None:
         self.action_save_config()
+
+    @on(Button.Pressed, "#btn-apply-live")
+    def _btn_apply_live(self) -> None:
+        self.action_apply_live()
 
     @on(Button.Pressed, "#btn-launch")
     def _btn_launch(self) -> None:
