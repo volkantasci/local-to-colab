@@ -53,19 +53,6 @@ GPU_TARGET_META: dict[str, tuple[str, bool, str]] = {
     "H100": ("H100", True, "ultra-a100-80gb"),
 }
 
-MODEL_OPTIONS: list[tuple[str, str]] = [
-    ("Qwen4 base (Unsloth)", "base"),
-    ("Fable5 Coding Distilled", "fable5"),
-]
-
-# Fable5 currently ships L4/A100 profiles; T4 falls back to the base model.
-FABLE5_PROFILE_BY_GPU: dict[str, str] = {
-    "L4": "fable5-l4-24gb",
-    "A100-40GB": "fable5-a100-40gb",
-    "A100-80GB": "fable5-a100-80gb",
-    "H100": "fable5-a100-80gb",
-}
-
 CTX_OPTIONS: list[tuple[str, int]] = [
     ("32K  (32,768 tokens)", 32768),
     ("64K  (65,536 tokens)", 65536),
@@ -147,24 +134,11 @@ IDLE_TIMEOUT_OPTIONS: list[tuple[str, int]] = [
 ]
 
 
-def _quant_options(model: str = "base") -> list[tuple[str, str]]:
-    prefix = "F5-" if model == "fable5" else "UD-"
+def _quant_options() -> list[tuple[str, str]]:
     return [
         (f"{name:<11}  {info['weights_gb']:>5.2f} GB  ·  {info['tier_hint']}", name)
         for name, info in colab_config.QUANT_CATALOG.items()
-        if name.startswith(prefix)
     ]
-
-
-def _cfg_to_model(cfg: colab_config.EffectiveColabConfig) -> str:
-    return "fable5" if str(cfg.profile).startswith("fable5-") else "base"
-
-
-def _profile_for(gpu_target: str, model: str) -> str:
-    base = GPU_TARGET_META.get(gpu_target, ("L4", False, "pro-l4-24gb"))[2]
-    if model == "fable5":
-        return FABLE5_PROFILE_BY_GPU.get(gpu_target, base)
-    return base
 
 
 def _nearest_option(value: Any, options: list[tuple[str, Any]]) -> Any:
@@ -463,14 +437,6 @@ class Qwen4ConfigApp(App[str | None]):
                 left = Vertical(classes="cfg-card", id="left-pane")
                 left.border_title = "1. Hardware, Model & Memory"
                 with left:
-                    yield Label("Model Family", classes="field-label")
-                    yield Select(
-                        MODEL_OPTIONS,
-                        value=_cfg_to_model(self.cfg),
-                        id="sel-model",
-                        allow_blank=False,
-                    )
-
                     yield Label("Colab GPU Tier", classes="field-label")
                     yield Select(
                         GPU_TARGET_OPTIONS,
@@ -479,10 +445,10 @@ class Qwen4ConfigApp(App[str | None]):
                         allow_blank=False,
                     )
 
-                    yield Label("Quantization (GGUF)", classes="field-label")
+                    yield Label("Unsloth Qwen 4 Quantization (GGUF)", classes="field-label")
                     yield Select(
-                        _quant_options(_cfg_to_model(self.cfg)),
-                        value=_nearest_option(self.cfg.quant, _quant_options(_cfg_to_model(self.cfg))),
+                        _quant_options(),
+                        value=_nearest_option(self.cfg.quant, _quant_options()),
                         id="sel-quant",
                         allow_blank=False,
                     )
@@ -647,14 +613,9 @@ class Qwen4ConfigApp(App[str | None]):
     def _apply_cfg_to_widgets(self, cfg: colab_config.EffectiveColabConfig) -> None:
         self._suppress_events = True
         self._last_gpu_target = _cfg_to_gpu_target(cfg)
-        model = _cfg_to_model(cfg)
         try:
-            self.query_one("#sel-model", Select).value = model
             self.query_one("#sel-gpu-target", Select).value = self._last_gpu_target
-            quant_sel = self.query_one("#sel-quant", Select)
-            quant_options = _quant_options(model)
-            quant_sel.set_options(quant_options)
-            quant_sel.value = _nearest_option(cfg.quant, quant_options)
+            self.query_one("#sel-quant", Select).value = _nearest_option(cfg.quant, _quant_options())
             self.query_one("#sel-ctx", Select).value = _nearest_option(cfg.ctx_size, CTX_OPTIONS)
             self.query_one("#sel-parallel", Select).value = _nearest_option(cfg.parallel, PARALLEL_OPTIONS)
             self.query_one("#sel-kv", Select).value = _nearest_option(cfg.cache_kv, KV_OPTIONS)
@@ -678,12 +639,7 @@ class Qwen4ConfigApp(App[str | None]):
         self._refresh_dashboard()
 
     def _apply_preset(self, gpu_target: str, *, use_vllm: bool = False) -> None:
-        gpu, high_mem, base_profile = GPU_TARGET_META[gpu_target]
-        model = str(self.query_one("#sel-model", Select).value)
-        use_vllm = use_vllm and model != "fable5"
-        profile = _profile_for(gpu_target, model)
-        if model == "fable5" and profile == base_profile and gpu_target == "T4":
-            self._set_banner("Fable5 profiles support L4/A100; using the base Qwen4 profile for T4.", level="warn")
+        gpu, high_mem, profile = GPU_TARGET_META[gpu_target]
         overrides: dict[str, Any] = {
             "profile": profile,
             "gpu": gpu,
@@ -720,11 +676,8 @@ class Qwen4ConfigApp(App[str | None]):
     def _sync_widget_constraints(self) -> None:
         """Disable physically impossible controls so users cannot break the configuration."""
         gpu_target = str(self.query_one("#sel-gpu-target", Select).value)
-        gpu, high_mem, _base_profile = GPU_TARGET_META.get(gpu_target, ("L4", False, "pro-l4-24gb"))
-        model = str(self.query_one("#sel-model", Select).value)
-        profile = _profile_for(gpu_target, model)
-        # Fable5 ships GGUF quants only; vLLM FP8 is base-model-only.
-        vllm_allowed = model != "fable5" and colab_config.gpu_supports_vllm_fp8(gpu, high_mem, profile)
+        gpu, high_mem, profile = GPU_TARGET_META.get(gpu_target, ("L4", False, "pro-l4-24gb"))
+        vllm_allowed = colab_config.gpu_supports_vllm_fp8(gpu, high_mem, profile)
 
         sw_vllm = self.query_one("#sw-vllm", Switch)
         lbl_vllm = self.query_one("#lbl-vllm", Label)
@@ -733,10 +686,7 @@ class Qwen4ConfigApp(App[str | None]):
             if not vllm_allowed:
                 sw_vllm.value = False
                 sw_vllm.disabled = True
-                if model == "fable5":
-                    lbl_vllm.update("Use vLLM FP8 Engine (locked — Fable5 is GGUF-only)")
-                else:
-                    lbl_vllm.update(f"Use vLLM FP8 Engine (locked — needs 80GB, not {gpu_target})")
+                lbl_vllm.update(f"Use vLLM FP8 Engine (locked — needs 80GB, not {gpu_target})")
             else:
                 sw_vllm.disabled = False
                 lbl_vllm.update("Use vLLM FP8 Engine (available on 80GB GPU)")
@@ -774,15 +724,11 @@ class Qwen4ConfigApp(App[str | None]):
 
     def _collect_config(self) -> colab_config.EffectiveColabConfig:
         gpu_target = str(self.query_one("#sel-gpu-target", Select).value)
-        gpu, high_mem, _base_profile = GPU_TARGET_META.get(gpu_target, ("L4", False, "pro-l4-24gb"))
-        model = str(self.query_one("#sel-model", Select).value)
-        profile = _profile_for(gpu_target, model)
+        gpu, high_mem, profile = GPU_TARGET_META.get(gpu_target, ("L4", False, "pro-l4-24gb"))
         batch_size = int(self.query_one("#sel-batch", Select).value)
         ubatch_size = min(batch_size, int(self.query_one("#sel-ubatch", Select).value))
-        use_vllm = (
-            model != "fable5"
-            and bool(self.query_one("#sw-vllm", Switch).value)
-            and colab_config.gpu_supports_vllm_fp8(gpu, high_mem, profile)
+        use_vllm = bool(self.query_one("#sw-vllm", Switch).value) and colab_config.gpu_supports_vllm_fp8(
+            gpu, high_mem, profile
         )
 
         return colab_config.resolve_config(
@@ -902,15 +848,9 @@ class Qwen4ConfigApp(App[str | None]):
         # Switching GPU automatically applies safe defaults for that GPU tier so users never hit OOM
         self._apply_preset(new_target)
 
-    @on(Select.Changed, "#sel-model")
-    def _on_model_changed(self, event: Select.Changed) -> None:
-        if self._suppress_events or event.value is Select.BLANK:
-            return
-        self._apply_preset(str(self.query_one("#sel-gpu-target", Select).value))
-
     @on(Select.Changed)
     def _on_select_changed(self, event: Select.Changed) -> None:
-        if self._suppress_events or event.select.id in ("sel-gpu-target", "sel-model"):
+        if self._suppress_events or event.select.id == "sel-gpu-target":
             return
         self._sync_widget_constraints()
         self._refresh_dashboard()
@@ -1008,8 +948,7 @@ class Qwen4ConfigApp(App[str | None]):
 
     def action_reset_profile(self) -> None:
         gpu_target = str(self.query_one("#sel-gpu-target", Select).value)
-        model = str(self.query_one("#sel-model", Select).value)
-        profile = _profile_for(gpu_target, model)
+        _, _, profile = GPU_TARGET_META.get(gpu_target, ("L4", False, "pro-l4-24gb"))
         colab_config.reset_env_overrides(self.env_path, profile=profile, source="tui-reset")
         self._apply_preset(gpu_target)
         self._set_banner(f"✓ Reset {self.env_path} overrides to clean '{profile}' defaults.", level="ok")

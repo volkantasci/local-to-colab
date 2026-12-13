@@ -1392,7 +1392,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_up = sub.add_parser("up", help="Provision Colab GPU, boot Qwen 4 with optional CLI overrides, sync .env & restart worker")
-    p_up.add_argument("--profile", choices=("free-t4-16gb", "pro-l4-24gb", "pro-a100-40gb", "ultra-a100-80gb", "fable5-l4-24gb", "fable5-a100-40gb", "fable5-a100-80gb"), default=None)
+    p_up.add_argument("--profile", choices=("free-t4-16gb", "pro-l4-24gb", "pro-a100-40gb", "ultra-a100-80gb"), default=None)
     p_up.add_argument("--gpu", choices=colab_config.ALLOWED_GPUS, default=None, help="Override Colab GPU accelerator")
     p_up.add_argument("--high-mem", dest="high_mem", action="store_true", default=None, help="Request high-RAM Colab VM")
     p_up.add_argument("--no-high-mem", dest="high_mem", action="store_false", help="Disable high-RAM VM flag")
@@ -1427,7 +1427,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_set = cfg_sub.add_parser("set", help="Persist key=value overrides into .env (e.g. reasoning=high ctx=98304)")
     p_set.add_argument("pairs", nargs="+", help="Assignments like profile=pro-l4-24gb ctx=98304 reasoning=low mtp=1")
     p_reset = cfg_sub.add_parser("reset", help="Reset Colab overrides in .env back to profile defaults")
-    p_reset.add_argument("--profile", choices=("free-t4-16gb", "pro-l4-24gb", "pro-a100-40gb", "ultra-a100-80gb", "fable5-l4-24gb", "fable5-a100-40gb", "fable5-a100-80gb"), default="")
+    p_reset.add_argument("--profile", choices=("free-t4-16gb", "pro-l4-24gb", "pro-a100-40gb", "ultra-a100-80gb"), default="")
     cfg_sub.add_parser("apply", help="Push live-updatable settings (idle timeout, reasoning) to running Colab without restart")
 
     p_status = sub.add_parser("status", help="Show active Colab sessions and worker health")

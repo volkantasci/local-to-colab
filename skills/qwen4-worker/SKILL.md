@@ -102,25 +102,6 @@ After auditing and merging worktree branches, clean up with `qwen4-worker clean-
    - **ACCEPT:** Report verified changes and test evidence concisely to the user.
    - **REVISE:** Issue a targeted, unanchored English revision order via `qwen4-worker dispatch --revision-of <run_id> ...`.
 
-## 5b. Fable5 Coding Distilled Profiles
-
-`banyohavlusu23/Qwen4-35B-A3B-Fable-5-Coding-Distilled-GGUF` is a coding/debugging fine-tune
-of Qwen4-35B-A3B. Its GGUFs omit the unchanged engram/PLE table; the profiles reuse Unsloth's
-existing `-00002-of-00002.gguf` engram shard via `--ple` (no duplicate PLE download if the base profile cache exists).
-
-```bash
-qwen4-worker up --profile fable5-l4-24gb --save --guard
-qwen4-worker up --profile fable5-a100-40gb --save --guard
-qwen4-worker up --profile fable5-a100-80gb --save --guard
-
-# Same-VM quant switch (no VM restart; llama-server reloads):
-qwen4-worker up --profile fable5-a100-40gb --quant F5-Q4_K_M --save
-```
-
-TUI: select **Model Family → Fable5 Coding Distilled**; GPU presets map to the matching
-`fable5-*` profile. Allowed F5 quants: `F5-IQ2_XXS`, `F5-IQ2_XS`, `F5-IQ4_XS`, `F5-Q3_K_M`,
-`F5-Q4_K_M`, `F5-Q6_K`, `F5-Q8_0`. vLLM FP8 is base-model-only.
-
 ## 6. Cost Safety (Colab Compute Units)
 
 Google Colab can reclaim an idle CLI runtime after **~28 minutes** without runtime activity. The CLI records that as `session_terminated` `reason="pruned"`; an explicit stop is `reason="user_requested"`. The in-VM proxy watchdog cannot release the VM.

@@ -38,14 +38,6 @@ QUANT_CATALOG: dict[str, dict[str, Any]] = {
     "UD-Q4_K_XL": {"weights_gb": 23.02, "engram_gb": 10.73, "tier_hint": "A100 40GB"},
     "UD-Q6_K_XL": {"weights_gb": 28.36, "engram_gb": 20.27, "tier_hint": "A100 40GB"},
     "UD-Q8_K_XL": {"weights_gb": 37.75, "engram_gb": 20.27, "tier_hint": "A100 80GB / H100"},
-    # Fable-5 Coding Distilled (single-file GGUFs; separate engram table via --ple)
-    "F5-IQ2_XXS": {"weights_gb": 12.76, "engram_gb": 10.73, "tier_hint": "Fable5 T4 16GB"},
-    "F5-IQ2_XS": {"weights_gb": 13.67, "engram_gb": 10.73, "tier_hint": "Fable5 T4 16GB (tight)"},
-    "F5-IQ4_XS": {"weights_gb": 18.31, "engram_gb": 10.73, "tier_hint": "Fable5 L4 24GB"},
-    "F5-Q3_K_M": {"weights_gb": 16.21, "engram_gb": 10.73, "tier_hint": "Fable5 L4 24GB (headroom)"},
-    "F5-Q4_K_M": {"weights_gb": 20.49, "engram_gb": 20.27, "tier_hint": "Fable5 A100 40GB"},
-    "F5-Q6_K": {"weights_gb": 28.41, "engram_gb": 20.27, "tier_hint": "Fable5 A100 40GB (recommended)"},
-    "F5-Q8_0": {"weights_gb": 36.83, "engram_gb": 20.27, "tier_hint": "Fable5 A100 80GB / H100"},
 }
 
 GPU_SPECS: dict[str, dict[str, Any]] = {
@@ -62,9 +54,6 @@ PROFILE_DEFAULT_GPU: dict[str, tuple[str, bool]] = {
     "pro-l4-24gb": ("L4", False),
     "pro-a100-40gb": ("A100", False),
     "ultra-a100-80gb": ("A100", True),
-    "fable5-l4-24gb": ("L4", False),
-    "fable5-a100-40gb": ("A100", False),
-    "fable5-a100-80gb": ("A100", True),
 }
 
 ALLOWED_GPUS = ("T4", "L4", "A100", "H100", "G4")
@@ -546,7 +535,6 @@ def auto_fix_config(cfg: EffectiveColabConfig) -> tuple[EffectiveColabConfig, li
         ubatch_size = min(batch_size, 512)
         fixes.append(f"Reduced ubatch_size to {ubatch_size} (must be <= batch_size)")
 
-    is_fable5 = str(profile).startswith("fable5-")
     if gpu == "T4":
         if lazy_mode != "on":
             lazy_mode = "on"
@@ -560,11 +548,7 @@ def auto_fix_config(cfg: EffectiveColabConfig) -> tuple[EffectiveColabConfig, li
         if parallel > 1:
             parallel = 1
             fixes.append("Set parallel=1 for T4 16GB")
-        if is_fable5:
-            if quant not in ("F5-IQ2_XXS", "F5-IQ2_XS"):
-                quant = "F5-IQ2_XXS"
-                fixes.append("Switched quant to F5-IQ2_XXS (fits T4 16GB)")
-        elif quant not in ("UD-IQ2_XXS", "UD-IQ2_XS"):
+        if quant not in ("UD-IQ2_XXS", "UD-IQ2_XS"):
             quant = "UD-IQ2_XXS"
             fixes.append("Switched quant to UD-IQ2_XXS (fits T4 16GB)")
         if ctx_size > 32768:
@@ -575,7 +559,7 @@ def auto_fix_config(cfg: EffectiveColabConfig) -> tuple[EffectiveColabConfig, li
             ubatch_size = 512
             fixes.append("Set ubatch_size=512 (keeps MTP + 131K safe on L4 24GB)")
         if QUANT_CATALOG.get(quant, {}).get("weights_gb", 99) > 19.2:
-            quant = "F5-IQ4_XS" if is_fable5 else "UD-IQ4_XS"
+            quant = "UD-IQ4_XS"
             fixes.append(f"Switched quant to {quant} (optimal fit for L4 24GB)")
         if ctx_size > 131072:
             ctx_size = 131072
@@ -585,7 +569,7 @@ def auto_fix_config(cfg: EffectiveColabConfig) -> tuple[EffectiveColabConfig, li
             fixes.append("Capped parallel slots to 2 for L4 24GB")
     elif gpu == "A100" and not high_mem and profile != "ultra-a100-80gb":
         if QUANT_CATALOG.get(quant, {}).get("weights_gb", 99) > 29.0:
-            quant = "F5-Q6_K" if is_fable5 else "UD-Q6_K_XL"
+            quant = "UD-Q6_K_XL"
             fixes.append(f"Switched quant to {quant} (optimal fit for A100 40GB)")
         if ctx_size > 196608:
             ctx_size = 131072

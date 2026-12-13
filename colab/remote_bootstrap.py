@@ -154,10 +154,6 @@ def main() -> int:
         "UD-IQ3_XXS": 18.0, "UD-IQ3_S": 19.0, "UD-Q3_K_XL": 20.0,
         "UD-IQ4_XS": 21.0, "UD-Q4_K_M": 24.5, "UD-Q4_K_XL": 25.5,
         "UD-Q6_K_XL": 30.5, "UD-Q8_K_XL": 42.0,
-        # Fable5 single-file quants (engram is in host RAM via --ple)
-        "F5-IQ2_XXS": 14.0, "F5-IQ2_XS": 15.0, "F5-IQ4_XS": 21.0,
-        "F5-Q3_K_M": 19.0, "F5-Q4_K_M": 24.5, "F5-Q6_K": 32.0,
-        "F5-Q8_0": 42.0,
     }
     required_vram = 60.0 if use_vllm else quant_min_vram.get(str(prof["quant_dir"]), float(prof["min_vram_gb"]))
     if vram_gb + 0.5 < required_vram:
@@ -267,8 +263,8 @@ def main() -> int:
         if not primary_path.exists():
             raise FileNotFoundError(f"Primary GGUF shard missing: {primary_path}")
 
-        # Fable5 (and similar) GGUFs omit the unchanged 20B engram/PLE table.
-        # Reuse Unsloth's table via --ple instead of downloading a second full copy.
+        # Some GGUFs omit the unchanged 20B engram/PLE table; reuse an existing
+        # compatible table via --ple instead of downloading a second full copy.
         ple_path = None
         ple_repo = str(prof.get("ple_hf_repo") or "").strip()
         if ple_repo:
