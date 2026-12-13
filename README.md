@@ -13,11 +13,15 @@ Production-grade **Supervisor -> Worker** coding orchestration connecting any ho
    - Native Anthropic Messages API (`/v1/messages`, SSE streaming, Jinja/`qwen4` tool calling) fronted by `colab/auth_compat_proxy.py` (constant-time Bearer/`x-api-key` auth on every route + `claude-*` model alias rewriting) and exposed over HTTPS via Cloudflare Tunnel (`cloudflared`).
 2. **Persistent Rootless Podman Worker (`container/`, `scripts/worker.sh`)**
    - Stays continuously alive (`sleep infinity`) with `--userns=keep-id` so host file ownership (`UID:GID`) is preserved.
+   - Ships Node 22, Python 3, and `uv` / `uvx` for fast Python project & tool management.
    - Pre-configures Claude Code CLI (`~/.claude/settings.json` + `~/.claude.json`) to route exclusively to the Colab Qwen 4 endpoint with telemetry disabled.
 3. **Agent-Agnostic Supervisor-Worker Dispatcher (`scripts/dispatch.py`)**
    - Enforces the **Strict English Rule** on every work order sent to the worker.
-   - Executes headless worker runs via `podman exec ... claude --bare -p --output-format json`.
-   - Automatically generates an audit bundle under `audit_logs/<run_id>/` (`audit_report.md`, `changes.diff`, `test_output.txt`, latency & token metrics) for the mandatory **Supervisor Final Audit Gate**.
+   - Executes headless worker runs via `podman exec ... claude --bare -p --output-format stream-json --verbose`, streaming NDJSON with a **stall guard** that warns on idle transcripts.
+   - Runs deterministic, script-measured hygiene checks: test anti-shrinking (test count may never drop), forbidden-file detection (`.env`, keys, `audit_logs/`, caches), and multi-runner test summary parsing for pytest, node:test, cargo test, jest/vitest, and go test.
+   - Strict `--read-only` review mode: the run fails hygiene if the repo changes at all.
+   - Automatically generates an audit bundle under `audit_logs/<run_id>/` — including an untruncated `final_response.md`, `changes.diff`, `test_output.txt`, and latency & token metrics — for the mandatory **Supervisor Final Audit Gate**.
+   - Live transcript watching (`qwen4-worker watch --all`), deterministic rubric scoring (`qwen4-worker score <run_id>`), and a cumulative run dashboard (`audit_logs/INDEX.md`) rebuilt after every run.
    - Universal agent discovery files: `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.agents/rules/supervisor-worker.md`, and `opencode.json`.
 
 ## Quick Start
@@ -68,6 +72,21 @@ qwen4-worker dispatch \
 
 qwen4-worker parallel --spec templates/parallel_batch.yaml --max-workers 2 --worktrees
 
-# 8. Stop Colab GPU when finished
-qwen4-worker down
+# 8. Watch, score, and audit runs
+qwen4-worker watch --all               # live transcript viewer (read-only; Ctrl+C stops watch only)
+qwen4-worker dispatch \
+  --read-only \
+  --task-name "audit-task" \
+  --task "Review the sandbox module and report risks. Do not modify any file."
+qwen4-worker score <run_id>            # rubric scoring -> evaluation.md (validated against measured checks)
+qwen4-worker index                     # rebuild audit_logs/INDEX.md run dashboard
+qwen4-worker prune --keep 20 [--dry-run]   # delete all but the 20 newest audit runs (never touches INDEX.md)
+
+# 9. Lifecycle & maintenance
+qwen4-worker merge [BRANCH] [--no-ff|--squash] [--delete] [--dry-run]  # safely merge qwen4/* worker branches
+qwen4-worker reconnect [--dry-run]     # refresh a dropped Cloudflare tunnel without restarting the LLM
+qwen4-worker down                      # stop Colab GPU (also: COLAB_IDLE_TIMEOUT_MINUTES in .env auto-stops
+                                       # an idle GPU after N minutes with no authorized traffic)
+
+# 10. GitHub Actions CI (.github/workflows/ci.yml) runs syntax checks and the pytest suite on push/PR.
 ```

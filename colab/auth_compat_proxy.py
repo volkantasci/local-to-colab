@@ -15,14 +15,16 @@ Sits between `cloudflared` (public HTTPS tunnel) and the local inference engine
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
 import logging
 import math
 import os
+import signal
 import time
 from contextlib import asynccontextmanager
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Callable
 
 import httpx
 from fastapi import FastAPI, Request, Response
@@ -49,6 +51,49 @@ STRIP_CACHE_CONTROL = os.environ.get("PROXY_STRIP_CACHE_CONTROL", "0") == "1"
 NORMALIZE_ADAPTIVE_THINKING = os.environ.get("PROXY_NORMALIZE_ADAPTIVE_THINKING", "1") == "1"
 ADAPTIVE_THINKING_BUDGET = int(os.environ.get("PROXY_ADAPTIVE_THINKING_BUDGET", "8192"))
 REQUEST_TIMEOUT_SECONDS = float(os.environ.get("PROXY_REQUEST_TIMEOUT", "600"))
+# Opt-in idle auto-shutdown watchdog: auto-stop the Colab GPU when the proxy sees no
+# authorized non-/health traffic for PROXY_IDLE_TIMEOUT_MINUTES minutes (0 or negative = disabled).
+PROXY_IDLE_TIMEOUT_MINUTES = float(os.environ.get("PROXY_IDLE_TIMEOUT_MINUTES", "0"))
+
+_last_activity_ts: float = time.monotonic()
+
+
+def touch_activity() -> None:
+    """Mark the proxy as active (called on every authorized non-/health request)."""
+    global _last_activity_ts
+    _last_activity_ts = time.monotonic()
+
+
+def idle_seconds() -> float:
+    """Seconds since the last authorized non-/health request (never negative)."""
+    return max(0.0, time.monotonic() - _last_activity_ts)
+
+
+def _default_idle_shutdown() -> None:
+    """Cleanly terminate this proxy process group (SIGTERM); bootstrap's supervisor chain tears down."""
+    logger.warning(
+        "Idle auto-shutdown triggered after %.1f idle seconds; sending SIGTERM to proxy pid=%d",
+        idle_seconds(),
+        os.getpid(),
+    )
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
+def check_idle_shutdown(
+    idle_timeout_minutes: float,
+    on_shutdown: Callable[[], None] | None = None,
+) -> bool:
+    """
+    Return True and invoke on_shutdown() (default: SIGTERM to this process) when the proxy
+    has been idle for at least idle_timeout_minutes. Disabled (False) when idle_timeout_minutes <= 0.
+    """
+    if idle_timeout_minutes <= 0:
+        return False
+    if idle_seconds() >= idle_timeout_minutes * 60.0:
+        handler = on_shutdown if on_shutdown is not None else _default_idle_shutdown
+        handler()
+        return True
+    return False
 
 HOP_BY_HOP_HEADERS = {
     "connection",
@@ -89,11 +134,36 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         ACTIVE_PROFILE,
         ACTIVE_ENGINE,
     )
+    if PROXY_IDLE_TIMEOUT_MINUTES > 0:
+        logger.info("Idle auto-shutdown enabled: %s minutes", PROXY_IDLE_TIMEOUT_MINUTES)
+        idle_watchdog_task = asyncio.create_task(_idle_watchdog_loop())
+    else:
+        idle_watchdog_task = None
     try:
         yield
     finally:
+        if idle_watchdog_task is not None:
+            idle_watchdog_task.cancel()
+            try:
+                await idle_watchdog_task
+            except (asyncio.CancelledError, Exception):
+                pass
         if _client is not None:
             await _client.aclose()
+
+
+async def _idle_watchdog_loop() -> None:
+    """Background loop: check idle auto-shutdown every 30 seconds."""
+    while True:
+        await asyncio.sleep(30)
+        try:
+            if check_idle_shutdown(PROXY_IDLE_TIMEOUT_MINUTES):
+                logger.warning("Idle auto-shutdown watchdog fired; proxy terminating.")
+                return
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Idle watchdog check failed: %s", exc)
 
 
 app = FastAPI(title="Qwen4 Authenticated Anthropic Edge Proxy", lifespan=lifespan)
@@ -327,6 +397,8 @@ async def health(request: Request) -> Response:
             "mtp_enabled": PROXY_MTP_ENABLED,
             "slot_ctx_size": PROXY_SLOT_CTX_SIZE,
             "auto_prune_overflow": PROXY_AUTO_PRUNE_OVERFLOW,
+            "idle_seconds": round(idle_seconds(), 1),
+            "idle_timeout_minutes": PROXY_IDLE_TIMEOUT_MINUTES,
         },
     )
 
@@ -368,6 +440,7 @@ async def count_tokens(request: Request) -> Response:
     if not _is_authorized(request):
         return _unauthorized_response()
 
+    touch_activity()
     assert _client is not None
     raw_body = await request.body()
     try:
@@ -404,6 +477,7 @@ async def anthropic_messages(request: Request) -> Response:
     if not _is_authorized(request):
         return _unauthorized_response()
 
+    touch_activity()
     assert _client is not None
     t0 = time.monotonic()
     raw_body = await request.body()
@@ -560,6 +634,7 @@ async def catch_all_proxy(full_path: str, request: Request) -> Response:
     if not _is_authorized(request):
         return _unauthorized_response()
 
+    touch_activity()
     assert _client is not None
     raw_body = await request.body()
     is_json = "application/json" in request.headers.get("content-type", "").lower()

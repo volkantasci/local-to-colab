@@ -348,6 +348,7 @@ def main() -> int:
             "PROXY_AUTO_PRUNE_OVERFLOW": "1",
             "PROXY_HOST": proxy_host,
             "PROXY_PORT": str(proxy_port),
+            "PROXY_IDLE_TIMEOUT_MINUTES": os.environ.get("COLAB_IDLE_TIMEOUT_MINUTES", "0"),
         }
     )
     proxy_log = LOGS_DIR / "proxy.log"

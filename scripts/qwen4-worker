@@ -139,6 +139,10 @@ cmd_down() {
   exec "${PY}" "${ORCH_DIR}/scripts/colab_remote.py" down "$@"
 }
 
+cmd_reconnect() {
+  exec "${PY}" "${ORCH_DIR}/scripts/colab_remote.py" --env-file "${ENV_FILE}" reconnect "$@"
+}
+
 cmd_status() {
   echo "=== Attached Host Workspace ==="
   echo "  WORKSPACE_DIR=$(get_env_val WORKSPACE_DIR)"
@@ -243,6 +247,24 @@ cmd_clean_worktrees() {
   echo "[qwen4-worker] Worktrees cleaned."
 }
 
+cmd_merge() {
+  local pass_args=()
+  local has_repo_dir=0
+  for arg in "$@"; do
+    case "$arg" in
+      --repo-dir|--repo-dir=*) has_repo_dir=1 ;;
+    esac
+  done
+  if [ "${has_repo_dir}" -eq 0 ]; then
+    local ws_dir
+    ws_dir="$(get_env_val WORKSPACE_DIR)"
+    if [ -n "${ws_dir}" ]; then
+      pass_args+=(--repo-dir "${ws_dir}")
+    fi
+  fi
+  exec "${PY}" "${ORCH_DIR}/scripts/merge_worktree.py" "${pass_args[@]}" "$@"
+}
+
 usage() {
   cat <<'EOF'
 qwen4-worker — Global CLI for Local-to-Colab Qwen 4 Supervisor-Worker Orchestrator
@@ -256,18 +278,27 @@ Commands (run from ANY project directory):
   config [show|set|reset] Open interactive Terminal UI (no args) or show/set/reset .env config
   tui                     Open interactive Terminal UI configurator directly
   down                    Stop and release Colab GPU VM (stops compute billing)
+  reconnect [--dry-run]   Refresh a dropped Cloudflare tunnel without restarting the LLM backend
   status                  Show attached workspace, Podman worker, and Colab sessions
   health                  Check Podman worker + Colab Qwen 4 /health
   logs [--container]      Tail remote Colab logs (or local Podman logs with --container)
   watch [--all] [--run]   Watch Qwen 4 worker live transcript (read-only; Ctrl+C stops watch only)
   score <run_id>          Validate score.json against measured checks & generate evaluation.md
   index                   Rebuild audit_logs/INDEX.md run history & token-offload summary
+  prune [--audit-root DIR] [--keep N] [--dry-run]
+                          Delete all but the N newest audit run dirs (default keep 20);
+                          never touches INDEX.md; rebuilds INDEX.md after real deletion
   ps                      List currently running worker tasks inside the Podman container
   shell                   Open interactive bash shell inside Podman worker at /workspace
   smoke-test              Run Phase 4 auth, SSE streaming & tool-calling smoke tests
   dispatch [args...]      Dispatch a strict-English work order (supports --auto-attach)
   parallel [args...]      Run multiple English work orders concurrently (--spec, --worktrees)
   clean-worktrees [DIR]   Remove temporary .qwen4-worktrees/ created by parallel mode
+  merge [BRANCH] [--list] [--no-ff] [--squash] [--delete] [--dry-run] [--repo-dir DIR]
+                          Safely merge a qwen4/* worker branch into the current branch.
+                          No args or --list: list qwen4/* branches. Refuses dirty working
+                          trees; aborts cleanly on conflicts; --delete removes the branch
+                          (and its worktree) after a successful merge.
   where                   Print attached WORKSPACE_DIR and orchestrator repo path
 EOF
 }
@@ -281,18 +312,21 @@ case "${subcmd}" in
   config)          cmd_config "$@" ;;
   tui|ui)          exec "${PY}" "${ORCH_DIR}/scripts/colab_tui.py" --env-file "${ENV_FILE}" "$@" ;;
   down)            cmd_down "$@" ;;
+  reconnect)       cmd_reconnect "$@" ;;
   status)          cmd_status "$@" ;;
   health)          cmd_health "$@" ;;
   logs)            cmd_logs "$@" ;;
   watch)           exec "${PY}" "${ORCH_DIR}/scripts/watch.py" "$@" ;;
   score)           exec "${PY}" "${ORCH_DIR}/scripts/score.py" "$@" ;;
   index)           exec "${PY}" "${ORCH_DIR}/scripts/index_runs.py" "$@" ;;
+  prune)           exec "${PY}" "${ORCH_DIR}/scripts/prune_logs.py" "$@" ;;
   ps)              exec "${ORCH_DIR}/scripts/worker.sh" exec ps -eo pid,etime,pcpu,pmem,comm,args --sort=-pcpu ;;
   shell)           exec "${ORCH_DIR}/scripts/worker.sh" shell "$@" ;;
   smoke-test)      exec "${PY}" "${ORCH_DIR}/scripts/smoke_test.py" --env-file "${ENV_FILE}" "$@" ;;
   dispatch)        cmd_dispatch "$@" ;;
   parallel)        cmd_parallel "$@" ;;
   clean-worktrees) cmd_clean_worktrees "$@" ;;
+  merge)           cmd_merge "$@" ;;
   where)
     echo "ORCHESTRATOR_DIR=${ORCH_DIR}"
     echo "WORKSPACE_DIR=$(get_env_val WORKSPACE_DIR)"

@@ -32,6 +32,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN npm install -g @anthropic-ai/claude-code \
     && npm cache clean --force
 
+# Install uv / uvx for fast Python project & tool management inside the worker
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
+
 # Configure git safe.directory globally for rootless UID-mapped workspace mounts
 RUN git config --system --add safe.directory '*'
 

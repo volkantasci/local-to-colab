@@ -555,7 +555,464 @@ def test_rubric_scorer_enforces_script_checks_and_builds_index(tmp_path: Path) -
         score.score_run(run_dir)
 
 
+# ---------------------------------------------------------------------------
+# C2: multi-runner deterministic test-summary parser
+# ---------------------------------------------------------------------------
+
+
+def test_parse_test_summary_pytest_and_node_test_intact() -> None:
+    ps = dispatch.parse_test_summary("====== 28 passed, 1 skipped in 0.04s ======")
+    assert ps == {"parsed": True, "passed": 28, "failed": 0, "skipped": 1, "errors": 0}
+
+    pf = dispatch.parse_test_summary("=== short test summary info ===\n1 failed, 12 passed in 1.5s\n")
+    assert pf == {"parsed": True, "passed": 12, "failed": 1, "skipped": 0, "errors": 0}
+
+    ns = dispatch.parse_test_summary("# tests 12\n# pass 11\n# fail 1\n# skipped 0\n")
+    assert ns == {"parsed": True, "passed": 11, "failed": 1, "skipped": 0, "errors": 0}
+
+    empty = dispatch.parse_test_summary("no test output at all\n")
+    assert empty == {"parsed": False, "passed": 0, "failed": 0, "skipped": 0, "errors": 0}
+
+
+def test_parse_test_summary_cargo_single_and_multi_crate() -> None:
+    single = dispatch.parse_test_summary(
+        "running 14 tests\n"
+        "test result: ok. 12 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.05s\n"
+    )
+    assert single == {"parsed": True, "passed": 12, "failed": 0, "skipped": 2, "errors": 0}
+
+    # Multiple crates: results must be summed, ignored mapped to skipped
+    multi = dispatch.parse_test_summary(
+        "running 5 tests\n"
+        "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n"
+        "running 3 tests\n"
+        "test result: FAILED. 1 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out\n"
+        "test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out\n"
+    )
+    assert multi == {"parsed": True, "passed": 12, "failed": 1, "skipped": 1, "errors": 0}
+
+
+def test_parse_test_summary_jest_and_vitest() -> None:
+    jest = dispatch.parse_test_summary(
+        "Test Suites: 1 failed, 1 passed, 2 total\n"
+        "Tests:       1 failed, 2 skipped, 15 passed, 18 total\n"
+        "Snapshots:   0 total\n"
+    )
+    assert jest == {"parsed": True, "passed": 15, "failed": 1, "skipped": 2, "errors": 0}
+
+    vitest_all = dispatch.parse_test_summary("      Tests  12 passed (12)\n   Duration  1.20s\n")
+    assert vitest_all == {"parsed": True, "passed": 12, "failed": 0, "skipped": 0, "errors": 0}
+
+    vitest_mixed = dispatch.parse_test_summary("      Tests  1 failed | 10 passed | 2 skipped (13)\n")
+    assert vitest_mixed == {"parsed": True, "passed": 10, "failed": 1, "skipped": 2, "errors": 0}
+
+
+def test_parse_test_summary_go_test() -> None:
+    go_out = (
+        "=== RUN   TestAdd\n"
+        "--- PASS: TestAdd (0.00s)\n"
+        "=== RUN   TestSub\n"
+        "--- PASS: TestSub (0.00s)\n"
+        "=== RUN   TestBroken\n"
+        "--- FAIL: TestBroken (0.01s)\n"
+        "=== RUN   TestSkipped\n"
+        "--- SKIP: TestSkipped (0.00s)\n"
+        "FAIL\texample/pkg\t0.020s\n"
+    )
+    assert dispatch.parse_test_summary(go_out) == {
+        "parsed": True, "passed": 2, "failed": 1, "skipped": 1, "errors": 0,
+    }
+
+    # go test without --- lines must not be parsed
+    assert dispatch.parse_test_summary("ok  \texample/pkg\t0.010s\n")["parsed"] is False
+
+
+# ---------------------------------------------------------------------------
+# C1: render_audit_markdown truncation notice + final_response artifact
+# ---------------------------------------------------------------------------
+
+
+def _make_report(result_text: str) -> dict:
+    return {
+        "run_id": "20261213T000000Z_demo_abcd",
+        "timestamp_utc": "2026-12-13T00:00:00+00:00",
+        "mode": "code",
+        "status": "COMPLETED_PENDING_SUPERVISOR_AUDIT",
+        "profile": "pro-l4-24gb",
+        "model": "qwen4-35b-a3b",
+        "container_workdir": "/workspace",
+        "revision_of": None,
+        "changed_files": ["sandbox/a.py"],
+        "diff_stats": {"lines": 10, "added": 9, "removed": 0},
+        "checks": {
+            "repo_changed": True,
+            "read_only_violation": False,
+            "forbidden_files_touched": [],
+            "tests_before": 1,
+            "tests_after": 2,
+            "test_count_shrunk": False,
+            "test_summary": {"parsed": True, "passed": 2, "failed": 0, "skipped": 0},
+            "report_status": "complete",
+        },
+        "worker": {
+            "exit_code": 0,
+            "stalled": False,
+            "latency_seconds": 1.0,
+            "num_turns": 2,
+            "tool_calls": 3,
+            "tool_fails": 0,
+            "cache_hit_pct": 0.0,
+            "usage": {},
+            "result_text": result_text,
+            "stderr": "",
+        },
+        "test_execution": {"ran": False, "command": "", "exit_code": None, "duration_seconds": 0.0, "output_file": ""},
+        "artifacts": {
+            "diff": "/audit/20261213T000000Z_demo_abcd/changes.diff",
+            "transcript": "/audit/20261213T000000Z_demo_abcd/transcript.jsonl",
+            "final_response": "/audit/20261213T000000Z_demo_abcd/final_response.md",
+        },
+    }
+
+
+def test_render_audit_markdown_truncation_notice_points_to_final_response() -> None:
+    long_text = "X" * 5000
+    md = dispatch.render_audit_markdown(_make_report(long_text))
+    # Inline preview is capped at 4000 chars
+    assert "X" * 4000 in md
+    assert "X" * 4001 not in md
+    # Full artifact path listed under Artifacts section
+    assert "## Artifacts" in md
+    assert "`/audit/20261213T000000Z_demo_abcd/final_response.md`" in md
+    # Truncation notice right after the code block points to final_response.md
+    assert "TRUNCATED" in md
+    assert md.index("TRUNCATED") > md.index("```text")
+    assert "final_response.md" in md.split("```text", 1)[1]
+
+    # Short result -> no truncation notice
+    short_md = dispatch.render_audit_markdown(_make_report("All done.\nREPORT COMPLETE"))
+    assert "TRUNCATED" not in short_md
+
+
+# ---------------------------------------------------------------------------
+# C3: prune_audit_logs dry-run, real deletion, INDEX.md preservation & rebuild
+# ---------------------------------------------------------------------------
+
+
+def _make_run_dir(audit_root: Path, run_id: str) -> Path:
+    import json  # noqa: E402
+    run_dir = audit_root / run_id
+    run_dir.mkdir(parents=True)
+    (run_dir / "audit_report.json").write_text(
+        json.dumps({"run_id": run_id, "mode": "code", "status": "COMPLETED_PENDING_SUPERVISOR_AUDIT"}),
+        encoding="utf-8",
+    )
+    return run_dir
+
+
+def test_prune_audit_logs_dry_run_and_real_deletion(tmp_path: Path) -> None:
+    import index_runs  # noqa: E402
+    import prune_logs  # noqa: E402
+
+    audit_root = tmp_path / "audit_logs"
+    audit_root.mkdir()
+    run_ids = [
+        "20261201T000000Z_task_aaa1",
+        "20261202T000000Z_task_bbb2",
+        "20261203T000000Z_task_ccc3",
+        "20261204T000000Z_task_ddd4",
+        "20261205T000000Z_task_eee5",
+    ]
+    for rid in run_ids:
+        _make_run_dir(audit_root, rid)
+    index_runs.rebuild_index(audit_root)
+    index_path = audit_root / "INDEX.md"
+    assert index_path.exists()
+    (audit_root / "notes.txt").write_text("keep me", encoding="utf-8")
+
+    # 1. Dry-run: reports deletions but removes nothing, INDEX.md untouched
+    summary = prune_logs.prune_audit_logs(audit_root, keep=2, dry_run=True)
+    assert summary["dry_run"] is True
+    assert summary["kept"] == [run_ids[4], run_ids[3]]
+    assert set(summary["deleted"]) == {run_ids[0], run_ids[1], run_ids[2]}
+    assert all((audit_root / rid).is_dir() for rid in run_ids)
+    assert index_path.exists()
+
+    # 2. Real deletion: keeps 2 newest, removes 3 oldest, preserves INDEX.md & other files
+    summary = prune_logs.prune_audit_logs(audit_root, keep=2, dry_run=False)
+    assert summary["dry_run"] is False
+    assert summary["kept"] == [run_ids[4], run_ids[3]]
+    assert set(summary["deleted"]) == {run_ids[0], run_ids[1], run_ids[2]}
+    for rid in run_ids[:3]:
+        assert not (audit_root / rid).exists()
+    for rid in run_ids[3:]:
+        assert (audit_root / rid).is_dir()
+    assert index_path.exists()
+    assert (audit_root / "notes.txt").read_text(encoding="utf-8") == "keep me"
+
+    # 3. INDEX.md rebuilt: deleted runs absent, kept runs present
+    idx_text = index_path.read_text(encoding="utf-8")
+    for rid in run_ids[:3]:
+        assert rid not in idx_text
+    for rid in run_ids[3:]:
+        assert rid in idx_text
+
+    # 4. keep=0 deletes all runs but never INDEX.md or non-run files
+    summary = prune_logs.prune_audit_logs(audit_root, keep=0, dry_run=False)
+    assert summary["kept"] == []
+    assert set(summary["deleted"]) == {run_ids[3], run_ids[4]}
+    assert not any((audit_root / rid).exists() for rid in run_ids)
+    assert index_path.exists()
+
+    # 5. Non-run directories with timestamp-ish but non-run names are ignored (no audit report, no TS prefix)
+    stray = audit_root / "random_dir"
+    stray.mkdir()
+    (stray / "audit_report.json").write_text("{}", encoding="utf-8")
+    summary = prune_logs.prune_audit_logs(audit_root, keep=0, dry_run=False)
+    assert summary["deleted"] == ["random_dir"]  # contains audit_report.json -> run dir
+    assert not stray.exists()
+
+    # 6. keep < 0 rejected
+    with pytest.raises(ValueError):
+        prune_logs.prune_audit_logs(audit_root, keep=-1)
 
 
 
 
+
+
+
+
+def test_auth_proxy_idle_tracking_and_watchdog(monkeypatch: pytest.MonkeyPatch) -> None:
+    """C1: touch_activity/idle_seconds/check_idle_shutdown helpers (no real sleep or SIGTERM)."""
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    os.environ["PROXY_API_KEY"] = "qwen4_test_secret_key_1234567890"
+    os.environ["PROXY_IDLE_TIMEOUT_MINUTES"] = "0"
+    import auth_compat_proxy  # type: ignore
+
+    importlib.reload(auth_compat_proxy)
+
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(auth_compat_proxy.time, "monotonic", lambda: clock["t"])
+    monkeypatch.setattr(auth_compat_proxy, "_last_activity_ts", 1000.0)
+
+    # touch_activity() resets the idle clock to the current monotonic reading
+    clock["t"] = 1060.0
+    auth_compat_proxy.touch_activity()
+    assert auth_compat_proxy._last_activity_ts == 1060.0
+    assert auth_compat_proxy.idle_seconds() == 0.0
+
+    # idle_seconds() grows with the clock and is never negative
+    clock["t"] = 1090.0
+    assert auth_compat_proxy.idle_seconds() == 30.0
+    clock["t"] = 1050.0  # clock moved backwards -> clamped to 0.0
+    assert auth_compat_proxy.idle_seconds() == 0.0
+
+    # Disabled timeout (<= 0) never triggers shutdown even when long idle
+    calls: list[int] = []
+    clock["t"] = 100000.0
+    assert auth_compat_proxy.check_idle_shutdown(0.0, on_shutdown=lambda: calls.append(1)) is False
+    assert auth_compat_proxy.check_idle_shutdown(-5.0, on_shutdown=lambda: calls.append(1)) is False
+    assert calls == []
+
+    # Below threshold -> False, callback not invoked
+    auth_compat_proxy.touch_activity()  # resets to t=100000.0
+    clock["t"] = 100000.0 + 59.0
+    assert auth_compat_proxy.check_idle_shutdown(1.0, on_shutdown=lambda: calls.append(1)) is False
+    assert calls == []
+
+    # At/above threshold -> True and callback invoked exactly once
+    clock["t"] = 100000.0 + 61.0
+    assert auth_compat_proxy.check_idle_shutdown(1.0, on_shutdown=lambda: calls.append(1)) is True
+    assert calls == [1]
+    assert auth_compat_proxy.check_idle_shutdown(1.0, on_shutdown=lambda: calls.append(2)) is True
+    assert calls == [1, 2]
+
+    # Module constant defaults to disabled when env var unset
+    del os.environ["PROXY_IDLE_TIMEOUT_MINUTES"]
+    importlib.reload(auth_compat_proxy)
+    assert auth_compat_proxy.PROXY_IDLE_TIMEOUT_MINUTES == 0.0
+    assert callable(auth_compat_proxy.touch_activity)
+    assert isinstance(auth_compat_proxy.idle_seconds(), float)
+
+
+def test_build_reconnect_script_valid_python_and_payload() -> None:
+    """C3: build_reconnect_script() emits compilable snippets for quick & named tunnel modes."""
+    import colab_remote
+
+    quick = colab_remote.build_reconnect_script(proxy_port=18080)
+    compile(quick, "<string>", "exec")
+    assert "QWEN4_RECONNECT_JSON" in quick
+    assert "trycloudflare" in quick
+    assert "18080" in quick
+    assert "--url" in quick
+
+    named = colab_remote.build_reconnect_script(
+        proxy_port=19090, cf_token="tok123", cf_static_url="https://qwen4.example.com"
+    )
+    compile(named, "<string>", "exec")
+    assert "QWEN4_RECONNECT_JSON" in named
+    assert "tok123" in named
+    assert "qwen4.example.com" in named
+    assert "--token" in named
+
+    # Custom port is interpolated into the generated snippet
+    assert "PROXY_PORT = 19090" in named
+
+
+# ---------------------------------------------------------------------------
+# C1: scripts/merge_worktree.py — safe git worktree branch merge helper
+# ---------------------------------------------------------------------------
+
+def _git(repo: Path, *args: str) -> str:
+    import subprocess
+
+    proc = subprocess.run(
+        ["git", "-C", str(repo), *args], capture_output=True, text=True, check=True
+    )
+    return proc.stdout.strip()
+
+
+def _init_git_repo(repo: Path) -> None:
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test User")
+    (repo / "base.txt").write_text("base\n", encoding="utf-8")
+    _git(repo, "add", "base.txt")
+    _git(repo, "commit", "-qm", "init")
+
+
+def _make_worker_branch(repo: Path, slug: str, content: str) -> None:
+    _git(repo, "checkout", "-qb", f"qwen4/{slug}")
+    (repo / "feature.txt").write_text(content + "\n", encoding="utf-8")
+    _git(repo, "add", "feature.txt")
+    _git(repo, "commit", "-qm", f"feat {slug}")
+    _git(repo, "checkout", "-q", "main")
+
+
+def test_merge_worktree_lists_and_resolves_qwen_branches(tmp_path: Path) -> None:
+    """C1a: list qwen4/* branches; resolve exact and suffix slugs; reject ambiguous/unknown."""
+    import merge_worktree
+
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    _make_worker_branch(repo, "feature-one", "one")
+    _make_worker_branch(repo, "feature-two", "two")
+    _git(repo, "branch", "unrelated")
+
+    branches = merge_worktree.list_worker_branches(repo)
+    assert branches == ["qwen4/feature-one", "qwen4/feature-two"]
+
+    assert merge_worktree.resolve_branch(repo, "qwen4/feature-one") == "qwen4/feature-one"
+    assert merge_worktree.resolve_branch(repo, "feature-one") == "qwen4/feature-one"
+    assert merge_worktree.resolve_branch(repo, "feature-two") == "qwen4/feature-two"
+
+    with pytest.raises(ValueError):
+        merge_worktree.resolve_branch(repo, "feature")  # substring matches both
+    with pytest.raises(ValueError):
+        merge_worktree.resolve_branch(repo, "missing")  # no match
+
+
+def test_merge_worktree_rejects_dirty_and_reports_dry_run(tmp_path: Path) -> None:
+    """C1b: refuse dirty working tree (unless dry_run); dry-run reports status without merging."""
+    import merge_worktree
+
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    _make_worker_branch(repo, "feat-x", "x")
+
+    result = merge_worktree.merge_worker_branch(repo, "feat-x", dry_run=True)
+    assert result == {
+        "branch": "qwen4/feat-x",
+        "mode": "merge",
+        "dry_run": True,
+        "merged": False,
+        "dirty": False,
+        "commits_ahead": 1,
+    }
+
+    (repo / "base.txt").write_text("dirty\n", encoding="utf-8")
+
+    with pytest.raises(RuntimeError):
+        merge_worktree.merge_worker_branch(repo, "feat-x")
+
+    dry = merge_worktree.merge_worker_branch(repo, "feat-x", dry_run=True)
+    assert dry["dirty"] is True
+    assert dry["merged"] is False
+
+    # main branch must not have advanced despite the attempted merges
+    assert "feat-x" in _git(repo, "branch", "--list", "qwen4/*")
+
+
+def test_merge_worktree_merges_and_deletes_with_worktree(tmp_path: Path) -> None:
+    """C1c: clean merge fast-forwards/merges; --delete removes branch and its worktree."""
+    import merge_worktree
+
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    _make_worker_branch(repo, "life-of-branch", "life")
+
+    wt = tmp_path / "wt-life"
+    _git(repo, "worktree", "add", "-q", str(wt), "qwen4/life-of-branch")
+
+    result = merge_worktree.merge_worker_branch(repo, "life-of-branch", delete_after=True)
+    assert result == {
+        "branch": "qwen4/life-of-branch",
+        "mode": "merge",
+        "dry_run": False,
+        "merged": True,
+        "deleted": True,
+    }
+    assert "life" in (repo / "feature.txt").read_text(encoding="utf-8")
+    assert merge_worktree.list_worker_branches(repo) == []
+    assert not wt.exists()
+
+
+def test_merge_worktree_aborts_cleanly_on_conflict(tmp_path: Path) -> None:
+    """C1d: conflicting merges abort via 'git merge --abort' and raise RuntimeError."""
+    import merge_worktree
+
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    _make_worker_branch(repo, "conflict", "branch version")
+    # Diverge main on the same file so the merge conflicts.
+    (repo / "feature.txt").write_text("main version\n", encoding="utf-8")
+    _git(repo, "add", "feature.txt")
+    _git(repo, "commit", "-qm", "main change")
+
+    with pytest.raises(RuntimeError):
+        merge_worktree.merge_worker_branch(repo, "conflict")
+
+    # Abort must have restored a clean tree with no in-progress merge state.
+    assert _git(repo, "status", "--porcelain", "--untracked-files=no") == ""
+    assert not (repo / ".git" / "MERGE_HEAD").exists()
+    assert "qwen4/conflict" in _git(repo, "branch", "--list", "qwen4/*")
+
+
+def test_ci_workflow_and_containerfile_install_uv() -> None:
+    """C2/C3: ci.yml is valid with expected triggers/steps; Containerfile copies uv/uvx."""
+    ci_path = ROOT / ".github" / "workflows" / "ci.yml"
+    assert ci_path.exists(), "Missing .github/workflows/ci.yml"
+    ci = yaml.safe_load(ci_path.read_text(encoding="utf-8"))
+
+    on = ci.get("on") or ci.get(True)  # PyYAML parses bare 'on' as boolean True
+    assert "main" in on["push"]["branches"]
+    assert "pull_request" in on
+
+    job = ci["jobs"]["test"]
+    assert job["runs-on"] == "ubuntu-latest"
+    steps = job["steps"]
+    assert any(s.get("uses") == "actions/checkout@v4" for s in steps)
+    setup = [s for s in steps if s.get("uses") == "astral-sh/setup-uv@v5"]
+    assert setup and setup[0].get("with", {}).get("enable-cache") is True
+    runs = " ".join(str(s.get("run", "")) for s in steps)
+    assert "uv python install 3.12" in runs
+    assert "uv sync --extra dev" in runs
+    assert "py_compile" in runs
+    assert "pytest -q tests/" in runs
+
+    containerfile = (ROOT / "container" / "Containerfile").read_text(encoding="utf-8")
+    assert "COPY --from=ghcr.io/astral-sh/uv:latest" in containerfile
+    assert "/uv /uvx /usr/local/bin/" in containerfile

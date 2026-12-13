@@ -15,6 +15,7 @@ Responsibilities:
        - changed_files.json
        - changes.diff  (git diff + unified diff of newly created files)
        - test_output.txt
+       - final_response.md (full untruncated worker response)
        - audit_report.json
        - audit_report.md (with mandatory Supervisor Final Audit Gate checklist)
 """
@@ -364,13 +365,107 @@ def count_test_declarations(target_dir: Path) -> int:
     return total
 
 
+def _parse_cargo_test(output_text: str) -> dict[str, Any] | None:
+    """Parse `cargo test` output: 'test result: ok. 12 passed; 0 failed; 2 ignored; ...' (sums multi-crate lines)."""
+    total_passed = 0
+    total_failed = 0
+    total_skipped = 0
+    found = False
+    for line in output_text.splitlines():
+        if "test result:" not in line:
+            continue
+        m_p = re.search(r"(\d+)\s+passed", line)
+        m_f = re.search(r"(\d+)\s+failed", line)
+        m_i = re.search(r"(\d+)\s+ignored", line)
+        if not (m_p or m_f or m_i):
+            continue
+        found = True
+        total_passed += int(m_p.group(1)) if m_p else 0
+        total_failed += int(m_f.group(1)) if m_f else 0
+        total_skipped += int(m_i.group(1)) if m_i else 0  # cargo 'ignored' -> skipped
+    if not found:
+        return None
+    return {
+        "parsed": True,
+        "passed": total_passed,
+        "failed": total_failed,
+        "skipped": total_skipped,
+        "errors": 0,
+    }
+
+
+def _parse_jest_vitest(output_text: str) -> dict[str, Any] | None:
+    """Parse jest/vitest summaries, e.g. 'Tests: 1 failed, 2 skipped, 15 passed, 18 total' or
+    'Tests  12 passed (12)' or 'Tests  1 failed | 10 passed | 2 skipped (13)'."""
+    passed = 0
+    failed = 0
+    skipped = 0
+    found = False
+    for line in output_text.splitlines():
+        # Matches 'Tests:' (jest) and 'Tests  ' (vitest); deliberately NOT 'Test Suites:'
+        if not re.match(r"^\s*Tests[\s:]", line):
+            continue
+        counts = re.findall(r"(\d+)\s+(passed|failed|skipped)", line)
+        if not counts:
+            continue
+        found = True
+        passed = failed = skipped = 0
+        for n, kind in counts:
+            if kind == "passed":
+                passed = int(n)
+            elif kind == "failed":
+                failed = int(n)
+            else:
+                skipped = int(n)
+    if not found:
+        return None
+    return {
+        "parsed": True,
+        "passed": passed,
+        "failed": failed,
+        "skipped": skipped,
+        "errors": 0,
+    }
+
+
+def _parse_go_test(output_text: str) -> dict[str, Any] | None:
+    """Parse `go test -v` output: count '--- PASS:', '--- FAIL:', and '--- SKIP:' lines."""
+    passed = 0
+    failed = 0
+    skipped = 0
+    for line in output_text.splitlines():
+        if re.search(r"^\s*---\s+PASS:", line):
+            passed += 1
+        elif re.search(r"^\s*---\s+FAIL:", line):
+            failed += 1
+        elif re.search(r"^\s*---\s+SKIP:", line):
+            skipped += 1
+    if not (passed or failed or skipped):
+        return None
+    return {
+        "parsed": True,
+        "passed": passed,
+        "failed": failed,
+        "skipped": skipped,
+        "errors": 0,
+    }
+
+
 def parse_test_summary(output_text: str) -> dict[str, Any]:
-    """Deterministically parse pass/fail/skip totals from pytest, node:test, unittest, or cargo test output."""
+    """Deterministically parse pass/fail/skip totals from pytest, node:test, unittest, cargo test,
+    jest/vitest, or go test output."""
     passed = 0
     failed = 0
     skipped = 0
     errors = 0
     parsed = False
+
+    # Multi-runner deterministic parsers (checked first: their formats would otherwise be
+    # mis-picked-up by the generic pytest-style line scan below).
+    for runner_parser in (_parse_cargo_test, _parse_jest_vitest, _parse_go_test):
+        runner_result = runner_parser(output_text)
+        if runner_result is not None:
+            return runner_result
 
     # pytest summary line e.g. "28 passed, 1 skipped in 0.04s" or "1 failed, 12 passed in 1.5s"
     for line in reversed(output_text.splitlines()):
@@ -503,6 +598,18 @@ def render_audit_markdown(report: dict[str, Any]) -> str:
         f"- **Parsed Test Totals:** {test_summary_line}",
     ]
 
+    worker_preview = worker_result.strip()[:4000]
+    truncated = len(worker_result.strip()) > 4000
+    truncation_note = (
+        (
+            f"> **NOTE:** The inline summary above was TRUNCATED at 4000 characters. "
+            f"The full, untruncated worker final response is saved at: "
+            f"`{report['artifacts'].get('final_response', 'N/A')}`"
+        )
+        if truncated
+        else ""
+    )
+
     return f"""# Supervisor Audit Report — `{report['run_id']}`
 
 - **Timestamp (UTC):** {report['timestamp_utc']}
@@ -524,14 +631,16 @@ def render_audit_markdown(report: dict[str, Any]) -> str:
 ## Artifacts
 - Full unified diff: `{report['artifacts']['diff']}` (`{report['diff_stats']['lines']}` lines, `+{report['diff_stats']['added']}` / `-{report['diff_stats']['removed']}`)
 - Live NDJSON transcript: `{report['artifacts'].get('transcript', 'N/A')}` (inspect via `qwen4-worker watch --run {report['run_id']} --all --no-follow`)
+- Full worker final response: `{report['artifacts'].get('final_response', 'N/A')}`
 
 ## Automated Test Verification
 {test_block}
 
 ## Worker Final Summary
 ```text
-{worker_result.strip()[:4000]}
+{worker_preview}
 ```
+{truncation_note}
 
 ## Mandatory Supervisor Final Audit Gate Checklist (`docs/CHECK.md` & `docs/RUBRIC.md`)
 Before accepting this work (or issuing a targeted English revision order), the Supervisor MUST verify:
@@ -939,6 +1048,11 @@ def main() -> int:
     result_text = str(parsed.get("result") or parsed.get("raw_text", ""))
     report_status = detect_report_status(result_text)
 
+    # Always persist the FULL (untruncated) worker final response for audit (stderr fallback if empty)
+    final_response_text = result_text if result_text.strip() else stderr_text
+    final_response_path = audit_dir / "final_response.md"
+    final_response_path.write_text(final_response_text, encoding="utf-8")
+
     checks_obj: dict[str, Any] = {
         "repo_changed": repo_changed,
         "read_only_violation": read_only_violation,
@@ -1004,6 +1118,7 @@ def main() -> int:
             "diff": str(diff_path),
             "changed_files": str(changed_files_path),
             "test_output": str(test_output_path) if test_output_path else "",
+            "final_response": str(final_response_path),
             "report_json": str(audit_dir / "audit_report.json"),
             "report_md": str(audit_dir / "audit_report.md"),
         },

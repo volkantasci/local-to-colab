@@ -253,6 +253,9 @@ def cmd_up(args: argparse.Namespace) -> int:
     }
     if os.environ.get("HF_TOKEN"):
         remote_env["HF_TOKEN"] = os.environ["HF_TOKEN"]
+    idle_timeout = env.get("COLAB_IDLE_TIMEOUT_MINUTES", "").strip()
+    if idle_timeout:
+        remote_env["COLAB_IDLE_TIMEOUT_MINUTES"] = idle_timeout
     if env.get("CLOUDFLARE_TUNNEL_TOKEN") and env.get("CLOUDFLARE_TUNNEL_URL"):
         remote_env["CLOUDFLARE_TUNNEL_TOKEN"] = env["CLOUDFLARE_TUNNEL_TOKEN"]
         remote_env["CLOUDFLARE_TUNNEL_URL"] = env["CLOUDFLARE_TUNNEL_URL"]
@@ -411,6 +414,130 @@ def cmd_logs(args: argparse.Namespace) -> int:
     return proc.returncode
 
 
+def build_reconnect_script(proxy_port: int = 18080, cf_token: str = "", cf_static_url: str = "") -> str:
+    """
+    Self-contained Python snippet for `colab exec` that refreshes a dropped Cloudflare
+    tunnel WITHOUT restarting the LLM backend or the auth proxy.
+
+    1) Verifies the local auth proxy on 127.0.0.1:{proxy_port} is still listening.
+    2) Kills any stale cloudflared and starts a fresh detached tunnel (named tunnel when
+       cf_token + cf_static_url are provided, otherwise a quick tunnel with up to 4 retries).
+    3) Prints QWEN4_RECONNECT_JSON={"base_url": "..."} for the host orchestrator.
+    """
+    return (
+        "import json, re, socket, subprocess, sys, time\n"
+        "from pathlib import Path\n"
+        f"PROXY_PORT = {int(proxy_port)}\n"
+        "CF_TOKEN = " + repr(cf_token) + "\n"
+        "CF_STATIC_URL = " + repr(cf_static_url) + "\n"
+        "BIN = Path('/content/qwen4_runtime/bin/cloudflared')\n"
+        "LOG = Path('/content/qwen4_runtime/logs/cloudflared.log')\n"
+        "s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n"
+        "s.settimeout(3)\n"
+        "try:\n"
+        "    s.connect(('127.0.0.1', PROXY_PORT))\n"
+        "except OSError:\n"
+        "    print(f'ERROR: local proxy on 127.0.0.1:{PROXY_PORT} is not listening. "
+        "Run `qwen4-worker up` first to (re)boot the full stack.', file=sys.stderr)\n"
+        "    sys.exit(1)\n"
+        "finally:\n"
+        "    s.close()\n"
+        "subprocess.run(['pkill', '-f', 'cloudflared'], stderr=subprocess.DEVNULL)\n"
+        "time.sleep(2)\n"
+        "LOG.parent.mkdir(parents=True, exist_ok=True)\n"
+        "log_fh = LOG.open('w', encoding='utf-8')\n"
+        "base_url = ''\n"
+        "if CF_TOKEN and CF_STATIC_URL:\n"
+        "    proc = subprocess.Popen(\n"
+        "        [str(BIN), 'tunnel', '--no-autoupdate', 'run', '--token', CF_TOKEN],\n"
+        "        stdin=subprocess.DEVNULL, stdout=log_fh, stderr=subprocess.STDOUT,\n"
+        "        start_new_session=True,\n"
+        "    )\n"
+        "    time.sleep(4)\n"
+        "    if proc.poll() is not None:\n"
+        "        print('ERROR: named cloudflared tunnel exited early with code ' + str(proc.returncode), file=sys.stderr)\n"
+        "        print(LOG.read_text(encoding='utf-8', errors='ignore')[-1500:], file=sys.stderr)\n"
+        "        sys.exit(1)\n"
+        "    base_url = CF_STATIC_URL.rstrip('/')\n"
+        "else:\n"
+        "    pat = re.compile(r'https://[a-z0-9-]+\\.trycloudflare\\.com')\n"
+        "    for attempt in range(1, 5):\n"
+        "        proc = subprocess.Popen(\n"
+        "            [str(BIN), 'tunnel', '--no-autoupdate', '--url', f'http://127.0.0.1:{PROXY_PORT}'],\n"
+        "            stdin=subprocess.DEVNULL, stdout=log_fh, stderr=subprocess.STDOUT,\n"
+        "            start_new_session=True,\n"
+        "        )\n"
+        "        for _ in range(30):\n"
+        "            if proc.poll() is not None:\n"
+        "                break\n"
+        "            m = pat.search(LOG.read_text(encoding='utf-8', errors='ignore'))\n"
+        "            if m:\n"
+        "                base_url = m.group(0)\n"
+        "                break\n"
+        "            time.sleep(1)\n"
+        "        if base_url:\n"
+        "            break\n"
+        "        print(f'cloudflared quick-tunnel attempt {attempt}/4 failed; retrying ...', file=sys.stderr)\n"
+        "        subprocess.run(['pkill', '-f', 'cloudflared'], stderr=subprocess.DEVNULL)\n"
+        "        time.sleep(attempt * 4)\n"
+        "    if not base_url:\n"
+        "        print('ERROR: Cloudflare quick tunnel failed after 4 retries (trycloudflare.com rate-limit?). "
+        "Set CLOUDFLARE_TUNNEL_TOKEN + CLOUDFLARE_TUNNEL_URL for a named tunnel.', file=sys.stderr)\n"
+        "        sys.exit(1)\n"
+        'print("QWEN4_RECONNECT_JSON=" + json.dumps({"base_url": base_url}))\n'
+    )
+
+
+def cmd_reconnect(args: argparse.Namespace) -> int:
+    env_file = Path(args.env_file) if args.env_file else ENV_FILE
+    env = colab_config.load_env_file(env_file)
+    eff = colab_config.resolve_config(
+        cli_overrides={"session": args.session} if args.session else None,
+        env_path=env_file,
+    )
+    session = eff.session
+    proxy_port = int(env.get("COLAB_PROXY_PORT", "18080") or 18080)
+    cf_token = env.get("CLOUDFLARE_TUNNEL_TOKEN", "").strip()
+    cf_static_url = env.get("CLOUDFLARE_TUNNEL_URL", "").strip()
+
+    if args.dry_run:
+        mode = "named" if (cf_token and cf_static_url) else "quick"
+        print(f"[colab-remote][DRY-RUN] Would reconnect Cloudflare tunnel for session '{session}'")
+        print(f"[colab-remote][DRY-RUN] Tunnel mode: {mode} | proxy_port={proxy_port}")
+        print(f"[colab-remote][DRY-RUN] env_file={env_file}")
+        return 0
+
+    colab_bin = find_colab_bin()
+    script = build_reconnect_script(proxy_port=proxy_port, cf_token=cf_token, cf_static_url=cf_static_url)
+    print(f"[colab-remote] Reconnecting Cloudflare tunnel for session '{session}' (LLM backend untouched) ...")
+    proc = subprocess.run(
+        [colab_bin, f"--auth={args.auth}", "exec", "-s", session, "--timeout", "180"],
+        input=script,
+        text=True,
+        capture_output=True,
+    )
+    sys.stdout.write(proc.stdout or "")
+    sys.stderr.write(proc.stderr or "")
+    if proc.returncode != 0:
+        raise SystemExit(f"Remote tunnel reconnect failed with exit code {proc.returncode}")
+
+    new_base_url = ""
+    for line in (proc.stdout or "").splitlines():
+        if line.strip().startswith("QWEN4_RECONNECT_JSON="):
+            payload = json.loads(line.strip().split("=", 1)[1])
+            new_base_url = str(payload.get("base_url", ""))
+    if not new_base_url:
+        raise SystemExit("Remote reconnect finished without emitting QWEN4_RECONNECT_JSON.")
+
+    colab_config.upsert_env_vars(env_file, {"COLAB_API_BASE_URL": new_base_url})
+    print(f"[colab-remote] Updated {env_file} with new endpoint: {new_base_url}")
+    print("[colab-remote] Restarting persistent Podman worker & verifying health ...")
+    subprocess.run([str(ROOT_DIR / "scripts" / "worker.sh"), "restart"], check=True)
+    subprocess.run([str(ROOT_DIR / "scripts" / "worker.sh"), "health"], check=True)
+    print("[colab-remote] Tunnel reconnected. Run `qwen4-worker smoke-test` or dispatch tasks.")
+    return 0
+
+
 def cmd_down(args: argparse.Namespace) -> int:
     colab_bin = find_colab_bin()
     eff = colab_config.resolve_config(
@@ -466,6 +593,15 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("status", help="Show active Colab sessions and worker health")
     p_logs = sub.add_parser("logs", help="Tail remote Colab inference/proxy/tunnel logs")
     p_logs.add_argument("-n", "--lines", type=int, default=40)
+    p_reconnect = sub.add_parser(
+        "reconnect",
+        help="Refresh a dropped Cloudflare tunnel without restarting the LLM backend",
+    )
+    p_reconnect.add_argument("--session", "-s", default=argparse.SUPPRESS, help="Override Colab CLI session name")
+    p_reconnect.add_argument("--env-file", default=argparse.SUPPRESS, help="Path to local .env file")
+    p_reconnect.add_argument("--auth", choices=("oauth2", "adc"), default=argparse.SUPPRESS, help="google-colab-cli auth mode")
+    p_reconnect.add_argument("--dry-run", action="store_true", help="Print session & tunnel target without calling colab")
+
     sub.add_parser("down", help="Stop and release the remote Colab GPU VM")
     return parser
 
@@ -481,6 +617,8 @@ def main() -> int:
         return cmd_status(args)
     if args.command == "logs":
         return cmd_logs(args)
+    if args.command == "reconnect":
+        return cmd_reconnect(args)
     if args.command == "down":
         return cmd_down(args)
     return 2

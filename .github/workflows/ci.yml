@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python and dependencies
+        run: |
+          uv python install 3.12
+          uv sync --extra dev
+
+      - name: Verify Python syntax
+        run: uv run python -m py_compile scripts/*.py colab/*.py
+
+      - name: Verify bash syntax
+        run: bash -n scripts/*.sh scripts/qwen4-worker container/entrypoint.sh
+
+      - name: Run test suite
+        run: uv run pytest -q tests/
