@@ -458,13 +458,15 @@ def test_deterministic_checks_and_stream_json_parser(tmp_path: Path) -> None:
     # stream-json NDJSON extraction & watch formatting
     ndjson = [
         '{"type":"system","subtype":"init","model":"qwen4-35b-a3b","cwd":"/workspace"}',
-        '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"a.py"}},{"type":"tool_use","name":"Edit","input":{"file_path":"a.py"}}]}}',
+        '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Read","input":{"file_path":"a.py"}},{"type":"tool_use","name":"Edit","input":{"file_path":"a.py"}},{"type":"tool_use","name":"Bash","input":{"__unparsedToolInput":{"raw":"cat > big.js <<EOF","len":1928}}}]}}',
         '{"type":"user","message":{"content":[{"type":"tool_result","is_error":true,"content":"file not found"}]}}',
         '{"type":"result","subtype":"success","is_error":false,"duration_ms":4200,"num_turns":3,"result":"Done.\\nREPORT COMPLETE","usage":{"input_tokens":1000,"cache_read_input_tokens":9000,"output_tokens":450}}',
     ]
     tel = dispatch.extract_stream_telemetry(ndjson)
-    assert tel["tool_calls"] == 2
+    assert tel["tool_calls"] == 3
     assert tel["tool_fails"] == 1
+    assert tel["unparsed_tool_inputs"] == 1
+    assert tel["unparsed_tool_names"] == {"Bash": 1}
     assert tel["cache_hit_pct"] == 90.0
     assert tel["num_turns"] == 3
 

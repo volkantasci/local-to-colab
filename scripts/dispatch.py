@@ -520,6 +520,8 @@ def extract_stream_telemetry(transcript_lines: list[str]) -> dict[str, Any]:
     """Extract final result, token usage, turns, tool calls, and tool failures from stream-json NDJSON."""
     tool_calls = 0
     tool_fails = 0
+    unparsed_tool_inputs = 0
+    unparsed_tool_names: dict[str, int] = {}
     result_event: dict[str, Any] = {}
     last_assistant_text = ""
 
@@ -541,6 +543,11 @@ def extract_stream_telemetry(transcript_lines: list[str]) -> dict[str, Any]:
                     continue
                 if block.get("type") == "tool_use":
                     tool_calls += 1
+                    tool_input = block.get("input")
+                    if isinstance(tool_input, dict) and "__unparsedToolInput" in tool_input:
+                        unparsed_tool_inputs += 1
+                        tool_name = str(block.get("name") or "unknown")
+                        unparsed_tool_names[tool_name] = unparsed_tool_names.get(tool_name, 0) + 1
                 elif block.get("type") == "text" and block.get("text"):
                     last_assistant_text = str(block["text"])
         elif etype == "user":
@@ -561,6 +568,8 @@ def extract_stream_telemetry(transcript_lines: list[str]) -> dict[str, Any]:
             **result_event,
             "tool_calls": tool_calls,
             "tool_fails": tool_fails,
+            "unparsed_tool_inputs": unparsed_tool_inputs,
+            "unparsed_tool_names": unparsed_tool_names,
             "cache_hit_pct": cache_hit_pct,
         }
 
@@ -569,6 +578,8 @@ def extract_stream_telemetry(transcript_lines: list[str]) -> dict[str, Any]:
     fallback.setdefault("result", last_assistant_text)
     fallback["tool_calls"] = tool_calls
     fallback["tool_fails"] = tool_fails
+    fallback["unparsed_tool_inputs"] = unparsed_tool_inputs
+    fallback["unparsed_tool_names"] = unparsed_tool_names
     fallback["cache_hit_pct"] = 0.0
     return fallback
 
@@ -630,6 +641,13 @@ def render_audit_markdown(report: dict[str, Any]) -> str:
         else "unparsed"
     )
     forbidden = checks.get("forbidden_files_touched") or []
+    unparsed_count = report["worker"].get("unparsed_tool_inputs", 0) or 0
+    unparsed_names = report["worker"].get("unparsed_tool_names") or {}
+    unparsed_detail = (
+        ", ".join(f"{name} x{count}" for name, count in sorted(unparsed_names.items()))
+        if unparsed_names
+        else "none"
+    )
     hygiene_lines = [
         f"- **Mode:** `{report.get('mode', 'code')}` | **Repo Changed:** `{checks.get('repo_changed', False)}` | **Read-Only Violation:** `{checks.get('read_only_violation', False)}`",
         f"- **Report Marker:** `{checks.get('report_status', 'unknown')}` (`REPORT COMPLETE` expected)",
@@ -659,6 +677,7 @@ def render_audit_markdown(report: dict[str, Any]) -> str:
 - **Worker Exit Code:** `{report['worker']['exit_code']}` | **Stall Detected:** `{report['worker'].get('stalled', False)}`
 - **Wall-Clock Latency:** `{report['worker']['latency_seconds']:.2f}s`
 - **Turns / Tool Calls:** turns=`{report['worker'].get('num_turns', 'n/a')}` | tools=`{report['worker'].get('tool_calls', 'n/a')}` (fails=`{report['worker'].get('tool_fails', 0)}`)
+- **Unparsed Tool Inputs:** `{unparsed_count}` ({unparsed_detail}; truncated or malformed tool-call JSON)
 - **Token Usage:** input=`{usage.get('input_tokens', 'n/a')}` output=`{usage.get('output_tokens', 'n/a')}` cache_read=`{usage.get('cache_read_input_tokens', 'n/a')}` (cache_hit=`{report['worker'].get('cache_hit_pct', 0)}%`)
 - **Revision Of:** `{report['revision_of'] or 'initial'}`
 
@@ -1245,6 +1264,8 @@ def main() -> int:
             "num_turns": parsed.get("num_turns"),
             "tool_calls": parsed.get("tool_calls"),
             "tool_fails": parsed.get("tool_fails"),
+            "unparsed_tool_inputs": parsed.get("unparsed_tool_inputs", 0),
+            "unparsed_tool_names": parsed.get("unparsed_tool_names") or {},
             "cache_hit_pct": parsed.get("cache_hit_pct"),
             "is_error": parsed.get("is_error"),
             "usage": parsed.get("usage"),
