@@ -80,6 +80,9 @@ def main() -> int:
     release_override = os.environ.get("LLAMA_CPP_RELEASE", "").strip()
     mtp_override = os.environ.get("COLAB_ENABLE_MTP", "").strip()
     effort_override = os.environ.get("COLAB_REASONING_EFFORT", "").strip().lower()
+    vision_override = os.environ.get("COLAB_VISION", "").strip().lower()
+    mmproj_file_override = os.environ.get("COLAB_MMPROJ_FILE", "").strip()
+    mmproj_offload_override = os.environ.get("COLAB_MMPROJ_OFFLOAD", "").strip().lower()
 
     if len(api_key) < 16:
         raise RuntimeError("COLAB_API_KEY env var must be >= 16 chars.")
@@ -202,9 +205,24 @@ def main() -> int:
         raise ValueError(
             f"Invalid COLAB_REASONING_EFFORT='{reasoning_effort}'. Must be xhigh, high, low, off, or auto."
         )
+    vision_cfg = defaults.get("vision") or {}
+    vision_enabled = (
+        vision_override in ("1", "true", "yes", "on")
+        if vision_override
+        else bool(vision_cfg.get("enabled", False))
+    )
+    mmproj_file = mmproj_file_override or str(
+        prof.get("mmproj_file") or vision_cfg.get("mmproj_file", "mmproj-F16.gguf")
+    )
+    mmproj_offload = (
+        mmproj_offload_override in ("1", "true", "yes", "on")
+        if mmproj_offload_override
+        else bool(prof.get("mmproj_offload", vram_gb >= 36.0))
+    )
     print(
         f"[bootstrap] Performance tuning -> mtp={mtp_enabled} reasoning_effort={reasoning_effort} "
-        f"lazy_mode={prof['lazy_mode']} parallel={prof['parallel']}",
+        f"lazy_mode={prof['lazy_mode']} parallel={prof['parallel']} "
+        f"vision={vision_enabled} (mmproj_offload={mmproj_offload})",
         flush=True,
     )
 
@@ -252,16 +270,36 @@ def main() -> int:
 
         repo_id = str(prof["hf_repo"])
         target_dir = MODELS_DIR / repo_id.replace("/", "__")
-        print(f"[bootstrap] Fetching {repo_id} ({prof['allow_patterns']}) ...", flush=True)
+        allow_patterns = list(prof["allow_patterns"])
+        if vision_enabled and mmproj_file not in allow_patterns:
+            allow_patterns.append(mmproj_file)
+        print(f"[bootstrap] Fetching {repo_id} ({allow_patterns}) ...", flush=True)
         snapshot_download(
             repo_id=repo_id,
             local_dir=str(target_dir),
-            allow_patterns=prof["allow_patterns"],
+            allow_patterns=allow_patterns,
             token=hf_token or None,
         )
         primary_path = target_dir / str(prof["primary_file"])
         if not primary_path.exists():
             raise FileNotFoundError(f"Primary GGUF shard missing: {primary_path}")
+
+        mmproj_path: Path | None = None
+        if vision_enabled:
+            candidate_mmproj = target_dir / mmproj_file
+            if not candidate_mmproj.exists():
+                matches = list(target_dir.rglob(Path(mmproj_file).name))
+                candidate_mmproj = matches[0] if matches else candidate_mmproj
+            if not candidate_mmproj.exists():
+                raise FileNotFoundError(
+                    f"Vision projector GGUF missing: {candidate_mmproj} (requested COLAB_MMPROJ_FILE={mmproj_file})"
+                )
+            mmproj_path = candidate_mmproj
+            print(
+                f"[bootstrap] Vision projector ready: {mmproj_path.name} "
+                f"(offload={'gpu' if mmproj_offload else 'cpu/--no-mmproj-offload'})",
+                flush=True,
+            )
 
         # Some GGUFs omit the unchanged 20B engram/PLE table; reuse an existing
         # compatible table via --ple instead of downloading a second full copy.
@@ -291,6 +329,10 @@ def main() -> int:
         ]
         if ple_path is not None:
             backend_cmd.extend(["--ple", str(ple_path)])
+        if mmproj_path is not None:
+            backend_cmd.extend(["--mmproj", str(mmproj_path)])
+            if not mmproj_offload:
+                backend_cmd.append("--no-mmproj-offload")
         backend_cmd.extend([
             "--alias", served_model,
             "--host", backend_host,
@@ -374,6 +416,8 @@ def main() -> int:
             "ACTIVE_ENGINE": engine_label,
             "PROXY_REASONING_EFFORT": reasoning_effort,
             "PROXY_MTP_ENABLED": "1" if mtp_enabled else "0",
+            "PROXY_VISION_ENABLED": "1" if (vision_enabled and not use_vllm) else "0",
+            "PROXY_MMPROJ_OFFLOAD": "1" if (vision_enabled and mmproj_offload and not use_vllm) else "0",
             "PROXY_SLOT_CTX_SIZE": str(slot_ctx),
             "PROXY_AUTO_PRUNE_OVERFLOW": "1",
             "PROXY_HOST": proxy_host,
@@ -482,6 +526,8 @@ def main() -> int:
         "backend_port": backend_port,
         "proxy_port": proxy_port,
         "engine": engine_label,
+        "vision": vision_enabled and not use_vllm,
+        "mmproj_offload": mmproj_offload if (vision_enabled and not use_vllm) else False,
         "gpu": gpu_name,
         "vram_gb": vram_gb,
         "pids": {

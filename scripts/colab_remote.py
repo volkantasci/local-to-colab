@@ -48,6 +48,7 @@ GUARD_PID_FILE = LOGS_DIR / "colab_guard.pid"
 
 sys.path.insert(0, str(SCRIPT_DIR))
 import colab_config  # noqa: E402
+import local_bridge  # noqa: E402
 
 
 TRANSIENT_CAPACITY_MARKERS = (
@@ -237,6 +238,12 @@ def print_config_table(eff: colab_config.EffectiveColabConfig) -> None:
             ("lazy_mode", eff.lazy_mode),
             ("cache_kv", eff.cache_kv),
             ("enable_mtp", f"{eff.enable_mtp} (draft_n_max={eff.mtp_draft_max})"),
+            (
+                "vision (mmproj)",
+                f"ON ({eff.mmproj_file}, {'GPU' if eff.mmproj_offload else 'CPU / 0 VRAM'})"
+                if eff.vision
+                else "OFF (text-only; enable via --vision)",
+            ),
             ("reasoning_effort", eff.reasoning_effort),
             ("sampling", f"temp={eff.temp}, top_p={eff.top_p}, top_k={eff.top_k}, presence_penalty={eff.presence_penalty}"),
             ("idle_timeout", f"{eff.idle_timeout_minutes} min (auto-stop)" if eff.idle_timeout_minutes > 0 else "disabled (0)"),
@@ -244,7 +251,7 @@ def print_config_table(eff: colab_config.EffectiveColabConfig) -> None:
         ]
         source_keys = [
             "profile", "gpu", "use_vllm", "quant", "ctx_size", "parallel", "batch_size",
-            "lazy_mode", "cache_kv", "enable_mtp", "reasoning_effort", "temp", "idle_timeout_minutes", "session",
+            "lazy_mode", "cache_kv", "enable_mtp", "vision", "reasoning_effort", "temp", "idle_timeout_minutes", "session",
         ]
         for (label, val), sk in zip(rows, source_keys):
             src = eff.sources.get(sk, "profile")
@@ -288,6 +295,9 @@ def extract_cli_overrides(args: argparse.Namespace) -> dict[str, Any]:
         ("top_k", "top_k"),
         ("presence_penalty", "presence_penalty"),
         ("use_vllm", "use_vllm"),
+        ("vision", "vision"),
+        ("mmproj_file", "mmproj_file"),
+        ("mmproj_offload", "mmproj_offload"),
         ("session", "session"),
         ("idle_timeout", "idle_timeout_minutes"),
     ]
@@ -469,6 +479,9 @@ def cmd_up(args: argparse.Namespace) -> int:
         "COLAB_TOP_P": str(eff.top_p),
         "COLAB_TOP_K": str(eff.top_k),
         "COLAB_PRESENCE_PENALTY": str(eff.presence_penalty),
+        "COLAB_VISION": "1" if eff.vision else "0",
+        "COLAB_MMPROJ_FILE": eff.mmproj_file,
+        "COLAB_MMPROJ_OFFLOAD": "1" if eff.mmproj_offload else "0",
     }
     if os.environ.get("HF_TOKEN"):
         remote_env["HF_TOKEN"] = os.environ["HF_TOKEN"]
@@ -539,6 +552,9 @@ def cmd_up(args: argparse.Namespace) -> int:
         source="up-ready",
     )
     print(f"\n[colab-remote] Updated {env_file} with live endpoint: {ready_payload['base_url']}")
+    bridge_res = local_bridge.ensure_bridge_running(env_file)
+    if bridge_res.get("ok"):
+        print(f"[colab-remote] Fixed local loopback bridge ready: {bridge_res['url']} (OpenAI: {bridge_res['url']}/v1)")
     append_session_event(
         {
             "event": "up.ready",
@@ -628,6 +644,9 @@ def cmd_config(args: argparse.Namespace) -> int:
             "top_k": "COLAB_TOP_K",
             "presence_penalty": "COLAB_PRESENCE_PENALTY",
             "use_vllm": "COLAB_USE_VLLM",
+            "vision": "COLAB_VISION",
+            "mmproj_file": "COLAB_MMPROJ_FILE",
+            "mmproj_offload": "COLAB_MMPROJ_OFFLOAD",
             "session": "COLAB_SESSION",
             "idle": "COLAB_IDLE_TIMEOUT_MINUTES",
             "idle_timeout": "COLAB_IDLE_TIMEOUT_MINUTES",
@@ -649,7 +668,7 @@ def cmd_config(args: argparse.Namespace) -> int:
         merged_env = colab_config.load_env_file(env_file)
         if "COLAB_PROFILE" in updates and len(updates) == 1:
             # Switching profile alone clears stale hardware overrides so new profile defaults take effect
-            for stale_k in ("COLAB_GPU", "COLAB_HIGH_MEM", "COLAB_QUANT", "COLAB_CTX_SIZE", "COLAB_PARALLEL", "COLAB_BATCH_SIZE", "COLAB_UBATCH_SIZE", "COLAB_LAZY_MODE", "COLAB_CACHE_KV", "COLAB_USE_VLLM"):
+            for stale_k in ("COLAB_GPU", "COLAB_HIGH_MEM", "COLAB_QUANT", "COLAB_CTX_SIZE", "COLAB_PARALLEL", "COLAB_BATCH_SIZE", "COLAB_UBATCH_SIZE", "COLAB_LAZY_MODE", "COLAB_CACHE_KV", "COLAB_USE_VLLM", "COLAB_MMPROJ_OFFLOAD"):
                 merged_env.pop(stale_k, None)
             colab_config.reset_env_overrides(env_file, profile=updates["COLAB_PROFILE"], source="config-set-profile")
         merged_env.update(updates)
@@ -1196,6 +1215,14 @@ def cmd_status(args: argparse.Namespace) -> int:
     subprocess.run([colab_bin, f"--auth={args.auth}", "status", "-s", eff.session], check=False)
     print("\n=== Worker & Endpoint Health ===")
     subprocess.run([str(ROOT_DIR / "scripts" / "worker.sh"), "health"], check=False)
+    print("\n=== Local Loopback Bridge ===")
+    b_url = local_bridge.bridge_base_url(Path(args.env_file))
+    b_pid = local_bridge.read_bridge_pid()
+    b_st = local_bridge.fetch_bridge_status(b_url)
+    if b_st:
+        print(f"Bridge: running at {b_url} (pid={b_pid or 'external'}, upstream={b_st.get('upstream_base_url') or 'unconfigured'})")
+    else:
+        print(f"Bridge: not running (start with `qwen4-worker bridge start`; url={b_url})")
     print_guard_status(eff.session)
     return 0
 
@@ -1338,6 +1365,7 @@ def cmd_reconnect(args: argparse.Namespace) -> int:
 
     colab_config.upsert_env_vars(env_file, {"COLAB_API_BASE_URL": new_base_url}, source="reconnect")
     print(f"[colab-remote] Updated {env_file} with new endpoint: {new_base_url}")
+    local_bridge.ensure_bridge_running(env_file)
     print("[colab-remote] Restarting persistent Podman worker & verifying health ...")
     subprocess.run([str(ROOT_DIR / "scripts" / "worker.sh"), "restart"], check=True)
     health_ok, health_output = run_worker_health_with_retry()
@@ -1413,6 +1441,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--presence-penalty", type=float, default=None, help="Sampling presence penalty (-2.0 to 2.0)")
     p_up.add_argument("--use-vllm", dest="use_vllm", action="store_true", default=None, help="Use vLLM FP8 backend (A100 80GB / H100)")
     p_up.add_argument("--no-vllm", dest="use_vllm", action="store_false", help="Use llama-server GGUF backend")
+    p_up.add_argument("--vision", dest="vision", action="store_true", default=None, help="Enable Qwen 4 multimodal vision projector (mmproj)")
+    p_up.add_argument("--no-vision", dest="vision", action="store_false", help="Disable multimodal vision projector (text-only)")
+    p_up.add_argument("--mmproj-file", dest="mmproj_file", default=None, help="Vision projector GGUF filename (default: mmproj-F16.gguf)")
+    p_up.add_argument("--mmproj-offload", dest="mmproj_offload", action="store_true", default=None, help="Offload vision projector to GPU (+~1.2 GiB VRAM)")
+    p_up.add_argument("--no-mmproj-offload", dest="mmproj_offload", action="store_false", help="Run vision projector on CPU (0 VRAM overhead; recommended for L4/T4)")
     p_up.add_argument("--idle-timeout", dest="idle_timeout", type=int, default=None, help="Auto-stop proxy after N idle minutes (0 = disabled)")
     p_up.add_argument("--save", action="store_true", help="Also persist CLI overrides into .env")
     p_up.add_argument("--dry-run", action="store_true", help="Print resolved config + VRAM estimate without starting Colab")

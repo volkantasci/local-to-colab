@@ -365,8 +365,14 @@ Commands (run from ANY project directory):
   workspace add|auto|list|remove|resolve
                           Register independent workdirs; each gets its own container + mount
   up [--here] [FLAGS...]  Boot Colab Qwen 4 with CLI overrides (--profile, --gpu, --quant, --ctx-size,
-                          --parallel, --reasoning, --no-mtp, --lazy-mode, --cache-kv, --save, --dry-run,
-                          --guard to auto-start the host-side keepalive/idle-stop daemon)
+                          --parallel, --reasoning, --no-mtp, --vision, --no-mmproj-offload, --lazy-mode,
+                          --cache-kv, --save, --dry-run, --guard to auto-start keepalive/idle-stop)
+  bridge start|stop|restart|status|serve
+                          Manage the fixed local loopback bridge (http://127.0.0.1:4141) that hot-reloads
+                          rotating Colab quick-tunnel URLs & API keys from .env automatically
+  opencode init|status|remove
+                          Wire OpenCode CLI/TUI natively to the local bridge (--global | --project DIR,
+                          --protocol openai|anthropic|both, --playwright for Playwright MCP)
   config [show|set|reset|apply] Open keyboard-first TUI (no args) or show/set/reset/live-apply .env config
   tui [--classic]         Open keyboard-first Terminal UI (--classic for the legacy mouse UI)
   guard [--daemon|--stop|--status|--once]
@@ -387,11 +393,11 @@ Commands (run from ANY project directory):
   ps                      List currently running worker tasks inside the Podman container
   shell                   Open interactive bash shell inside Podman worker at /workspace
   smoke-test              Run Phase 4 auth, SSE streaming & tool-calling smoke tests
-  dispatch [args...]      Dispatch English work order (isolated auto workspace by default;
-                          --workspace NAME|auto, --shared for legacy default, --test-cmd,
-                          --test-on-host, --host-test-cmd, --sandbox-mode container|bwrap)
+  dispatch [args...]      Dispatch English work order (--harness opencode|podman|auto; isolated auto
+                          workspace by default; --workspace NAME|auto, --shared, --opencode-protocol
+                          openai|anthropic, --test-cmd, --test-on-host, --host-test-cmd, --sandbox-mode)
   parallel [args...]      Run multiple English work orders concurrently (--spec, --worktrees,
-                          --workspace NAME, --test-on-host, --sandbox-mode container|bwrap)
+                          --harness opencode|podman|auto, --workspace NAME, --test-on-host, --sandbox-mode)
   clean-worktrees [DIR]   Remove temporary .qwen4-worktrees/ created by parallel mode
   merge [BRANCH] [--list] [--no-ff] [--squash] [--delete] [--dry-run] [--repo-dir DIR]
                           Safely merge a qwen4/* worker branch into the current branch.
@@ -409,6 +415,8 @@ case "${subcmd}" in
   attach)          cmd_attach "$@" ;;
   workspace)       cmd_workspace "$@" ;;
   up)              cmd_up "$@" ;;
+  bridge)          exec "${PY}" "${ORCH_DIR}/scripts/local_bridge.py" --env-file "${ENV_FILE}" "$@" ;;
+  opencode)        exec "${PY}" "${ORCH_DIR}/scripts/opencode_setup.py" --env-file "${ENV_FILE}" "$@" ;;
   config)          cmd_config "$@" ;;
   tui|ui)          exec "${PY}" "${ORCH_DIR}/scripts/qwen_tui.py" --env-file "${ENV_FILE}" "$@" ;;
   guard)           exec "${PY}" "${ORCH_DIR}/scripts/colab_remote.py" --env-file "${ENV_FILE}" guard "$@" ;;

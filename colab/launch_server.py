@@ -119,11 +119,19 @@ def ensure_cloudflared(install_dir: Path) -> Path:
     return cf_bin
 
 
-def download_gguf_shards(profile: dict[str, Any], models_dir: Path, hf_token: str | None) -> Path:
+def download_gguf_shards(
+    profile: dict[str, Any],
+    models_dir: Path,
+    hf_token: str | None,
+    *,
+    mmproj_file: str = "",
+) -> tuple[Path, Path | None]:
     from huggingface_hub import snapshot_download
 
     repo_id = profile["hf_repo"]
-    allow_patterns = profile["allow_patterns"]
+    allow_patterns = list(profile["allow_patterns"])
+    if mmproj_file and mmproj_file not in allow_patterns:
+        allow_patterns.append(mmproj_file)
     target_dir = models_dir / repo_id.replace("/", "__")
     print(f"[model] Downloading {repo_id} ({allow_patterns}) into {target_dir} ...")
     snapshot_download(
@@ -135,7 +143,15 @@ def download_gguf_shards(profile: dict[str, Any], models_dir: Path, hf_token: st
     primary = target_dir / profile["primary_file"]
     if not primary.exists():
         raise FileNotFoundError(f"Expected primary GGUF shard not found: {primary}")
-    return primary
+    mmproj_path: Path | None = None
+    if mmproj_file:
+        mmproj_path = target_dir / mmproj_file
+        if not mmproj_path.exists():
+            matches = list(target_dir.rglob(Path(mmproj_file).name))
+            mmproj_path = matches[0] if matches else mmproj_path
+        if not mmproj_path.exists():
+            raise FileNotFoundError(f"Expected vision projector GGUF not found: {mmproj_path}")
+    return primary, mmproj_path
 
 
 def build_llama_server_cmd(
@@ -147,6 +163,8 @@ def build_llama_server_cmd(
     *,
     mtp_enabled: bool | None = None,
     reasoning_effort: str | None = None,
+    mmproj_path: Path | None = None,
+    mmproj_offload: bool | None = None,
 ) -> list[str]:
     sampling = defaults["sampling"]
     spec_cfg = defaults.get("speculative") or {}
@@ -159,6 +177,13 @@ def build_llama_server_cmd(
         str(server_bin),
         "--model",
         str(model_path),
+    ]
+    if mmproj_path is not None:
+        cmd.extend(["--mmproj", str(mmproj_path)])
+        offload = bool(profile.get("mmproj_offload", False)) if mmproj_offload is None else mmproj_offload
+        if not offload:
+            cmd.append("--no-mmproj-offload")
+    cmd.extend([
         "--alias",
         defaults["served_model_name"],
         "--host",
@@ -204,7 +229,7 @@ def build_llama_server_cmd(
         str(sampling["min_p"]),
         "--presence-penalty",
         str(sampling["presence_penalty"]),
-    ]
+    ])
     if profile.get("kv_unified", True):
         cmd.append("--kv-unified")
     if use_mtp:
@@ -296,6 +321,10 @@ def main() -> int:
     parser.add_argument("--api-key", default=os.environ.get("COLAB_API_KEY", ""))
     parser.add_argument("--hf-token", default=os.environ.get("HF_TOKEN", ""))
     parser.add_argument("--use-vllm", action="store_true", help="Use vLLM FP8 backend on ultra-a100-80gb")
+    parser.add_argument("--vision", action="store_true", help="Enable Qwen 4 multimodal vision projector (--mmproj)")
+    parser.add_argument("--mmproj-file", default="", help="Override mmproj GGUF filename (default: mmproj-F16.gguf)")
+    parser.add_argument("--mmproj-offload", dest="mmproj_offload", action="store_true", default=None, help="Offload vision projector to GPU")
+    parser.add_argument("--no-mmproj-offload", dest="mmproj_offload", action="store_false", help="Run vision projector on CPU (0 VRAM)")
     parser.add_argument("--no-tunnel", action="store_true", help="Skip cloudflared tunnel (local test mode)")
     args = parser.parse_args()
 
@@ -350,8 +379,28 @@ def main() -> int:
                 defaults["llama_cpp_release"],
                 defaults["llama_cpp_cuda_variant"],
             )
-            model_path = download_gguf_shards(profile, args.models_dir, args.hf_token)
-            backend_cmd = build_llama_server_cmd(server_bin, model_path, profile, defaults, api_key)
+            vision_cfg = defaults.get("vision") or {}
+            vision_enabled = bool(args.vision or os.environ.get("COLAB_VISION", "").strip().lower() in ("1", "true", "yes"))
+            mmproj_name = (
+                args.mmproj_file
+                or os.environ.get("COLAB_MMPROJ_FILE", "").strip()
+                or str(profile.get("mmproj_file") or vision_cfg.get("mmproj_file", "mmproj-F16.gguf"))
+            )
+            model_path, mmproj_path = download_gguf_shards(
+                profile,
+                args.models_dir,
+                args.hf_token,
+                mmproj_file=mmproj_name if vision_enabled else "",
+            )
+            backend_cmd = build_llama_server_cmd(
+                server_bin,
+                model_path,
+                profile,
+                defaults,
+                api_key,
+                mmproj_path=mmproj_path,
+                mmproj_offload=args.mmproj_offload,
+            )
             backend_env = os.environ.copy()
             llama_root = server_bin.parent.parent if server_bin.parent.name == "bin" else server_bin.parent
             lib_dirs = sorted({str(p.parent) for p in llama_root.rglob("*.so*")})

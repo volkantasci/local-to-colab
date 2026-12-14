@@ -27,6 +27,13 @@ defaults:
   # Default Qwen4 worker reasoning effort (xhigh | high | low | off | auto).
   # 'low' is recommended for Supervisor->Worker execution (2-3x faster turnaround when specs are crisp).
   reasoning_effort: low
+  # Opt-in multimodal vision projector (mmproj GGUF in unsloth/Qwen4-35B-A3B-GGUF).
+  # Enabled via COLAB_VISION=1 or `qwen4-worker up --vision`.
+  # On 16GB/24GB GPUs (T4/L4), mmproj_offload defaults to false (--no-mmproj-offload -> 0 VRAM overhead).
+  vision:
+    enabled: false
+    mmproj_file: mmproj-F16.gguf
+    mmproj_vram_gb: 1.2
   # Official Qwen4-35B-A3B recommended sampling defaults (thinking mode)
   sampling:
     temperature: 1.0
@@ -66,6 +73,7 @@ profiles:
     fit: "off"
     reasoning: auto
     reasoning_format: auto
+    mmproj_offload: false
     extra_args: []
     notes: >
       Fits 100% of main MoE layers on T4 GPU while streaming the 10.73 GB IQ4_NL Engram
@@ -103,6 +111,7 @@ profiles:
     fit: "off"
     reasoning: auto
     reasoning_format: auto
+    mmproj_offload: false
     extra_args: []
     notes: >
       Recommended default. 4-bit dynamic quantization preserves high tool-calling accuracy
@@ -139,6 +148,7 @@ profiles:
     fit: "off"
     reasoning: auto
     reasoning_format: auto
+    mmproj_offload: true
     extra_args: []
     notes: >
       Near-lossless 6-bit backbone with 131K context and high-precision Q8_0 Engram
@@ -174,6 +184,7 @@ profiles:
     fit: "off"
     reasoning: auto
     reasoning_format: auto
+    mmproj_offload: true
     extra_args: []
     vllm_alternative:
       hf_repo: Qwen/Qwen4-35B-A3B-FP8

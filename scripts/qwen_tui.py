@@ -90,6 +90,9 @@ def _cfg_overrides(cfg: colab_config.EffectiveColabConfig) -> dict[str, Any]:
         "top_k": cfg.top_k,
         "presence_penalty": cfg.presence_penalty,
         "use_vllm": cfg.use_vllm,
+        "vision": cfg.vision,
+        "mmproj_file": cfg.mmproj_file,
+        "mmproj_offload": cfg.mmproj_offload,
         "session": cfg.session,
         "idle_timeout_minutes": cfg.idle_timeout_minutes,
     }
@@ -167,7 +170,7 @@ class EditorScreen(ModalScreen[dict[str, Any] | None]):
     ]
 
     FIELD_MAP: dict[str, list[str]] = {
-        "model": ["profile", "gpu", "use_vllm"],
+        "model": ["profile", "gpu", "use_vllm", "vision", "mmproj_offload"],
         "quant": ["quant", "ctx_size"],
         "performance": ["parallel", "batch_size", "ubatch_size", "lazy_mode", "cache_kv", "enable_mtp", "mtp_draft_max"],
         "sampling": ["reasoning_effort", "temp", "presence_penalty"],
@@ -197,6 +200,12 @@ class EditorScreen(ModalScreen[dict[str, Any] | None]):
                     with Horizontal(classes="switch-row"):
                         yield Label("Use vLLM FP8 (80GB base model only)")
                         yield Switch(value=self.cfg.use_vllm, id="ed-use_vllm")
+                    with Horizontal(classes="switch-row"):
+                        yield Label("Vision projector (mmproj-F16 for screenshots)")
+                        yield Switch(value=self.cfg.vision, id="ed-vision")
+                    with Horizontal(classes="switch-row"):
+                        yield Label("Offload vision mmproj to GPU (OFF = CPU / 0 VRAM on L4)")
+                        yield Switch(value=self.cfg.mmproj_offload, id="ed-mmproj_offload")
                 elif self.section == "quant":
                     yield self._label("GGUF quantization")
                     yield Select(_quant_options(), value=_nearest_option(self.cfg.quant, _quant_options()), id="ed-quant", allow_blank=False)
@@ -422,6 +431,11 @@ class QwenTuiApp(App[str | None]):
             row("Profile", cfg.profile, "profile")
             row("GPU", f"{cfg.gpu}{' high-mem' if cfg.high_mem else ''}", "gpu")
             row("Engine", "vLLM FP8" if cfg.use_vllm else "llama-server", "use_vllm")
+            row(
+                "Vision (mmproj)",
+                f"ON ({cfg.mmproj_file}, {'GPU' if cfg.mmproj_offload else 'CPU / 0 VRAM'})" if cfg.vision else "OFF (text-only)",
+                "vision",
+            )
             row("Served model", "from COLAB_SERVED_MODEL")
         elif section == "quant":
             row("Quantization", cfg.quant, "quant")
@@ -470,6 +484,8 @@ class QwenTuiApp(App[str | None]):
         status.append("Qwen4 ", style="bold cyan")
         status.append(f"{cfg.profile} · {cfg.gpu}{' HM' if cfg.high_mem else ''} · ")
         status.append(f"{cfg.quant} · {cfg.ctx_size // 1024}K · {cfg.parallel} slots · ")
+        if cfg.vision:
+            status.append("Vision ON · ", style="cyan")
         status.append("Guard " + ("ON" if self.guard_enabled else "OFF"), style="green" if self.guard_enabled else "yellow")
         if self.dirty:
             status.append(" · UNSAVED", style="yellow")

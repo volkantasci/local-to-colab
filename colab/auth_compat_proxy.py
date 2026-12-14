@@ -44,6 +44,8 @@ ACTIVE_PROFILE = os.environ.get("ACTIVE_PROFILE", "unknown")
 ACTIVE_ENGINE = os.environ.get("ACTIVE_ENGINE", "llama_cpp")
 PROXY_REASONING_EFFORT = os.environ.get("PROXY_REASONING_EFFORT", "auto").strip().lower()
 PROXY_MTP_ENABLED = os.environ.get("PROXY_MTP_ENABLED", "1") == "1"
+PROXY_VISION_ENABLED = os.environ.get("PROXY_VISION_ENABLED", "0") == "1"
+PROXY_MMPROJ_OFFLOAD = os.environ.get("PROXY_MMPROJ_OFFLOAD", "0") == "1"
 PROXY_SLOT_CTX_SIZE = int(os.environ.get("PROXY_SLOT_CTX_SIZE", "65536"))
 PROXY_MAX_OUTPUT_TOKENS = int(os.environ.get("PROXY_MAX_OUTPUT_TOKENS", "16384"))
 PROXY_AUTO_PRUNE_OVERFLOW = os.environ.get("PROXY_AUTO_PRUNE_OVERFLOW", "1") == "1"
@@ -357,6 +359,31 @@ def _normalize_anthropic_payload(payload: dict[str, Any]) -> dict[str, Any]:
     return _apply_live_reasoning_effort(data)
 
 
+def _normalize_openai_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Normalize OpenAI Chat Completions payloads for Qwen 4 / llama-server / OpenCode."""
+    data = dict(payload)
+
+    # Always map requested alias/model names to the active served Qwen 4 model
+    requested_model = str(data.get("model", ""))
+    if requested_model != SERVED_MODEL_NAME:
+        data["model"] = SERVED_MODEL_NAME
+
+    # Bound max_tokens / max_completion_tokens sensibly
+    for tok_key in ("max_tokens", "max_completion_tokens"):
+        val = data.get(tok_key)
+        if isinstance(val, int) and not isinstance(val, bool):
+            if val <= 0:
+                data[tok_key] = 1
+            elif PROXY_MAX_OUTPUT_TOKENS > 0 and val > PROXY_MAX_OUTPUT_TOKENS:
+                data[tok_key] = PROXY_MAX_OUTPUT_TOKENS
+
+    if PROXY_REASONING_EFFORT == "off":
+        data.pop("reasoning", None)
+        data.pop("reasoning_effort", None)
+
+    return _apply_live_reasoning_effort(data)
+
+
 def _is_context_overflow_error(status_code: int, body_bytes: bytes) -> bool:
     if status_code != 400:
         return False
@@ -397,44 +424,73 @@ def _prune_payload_for_context_overflow(
         "\n... [trimmed by qwen4-proxy to stay within context window; "
         "re-read targeted line ranges if needed]"
     )
+    img_stub_note = "[earlier image omitted by qwen4-proxy to stay within context window]"
+
+    def _is_image_block(blk: dict[str, Any]) -> bool:
+        return blk.get("type") in ("image", "image_url", "input_image")
+
+    def _estimate_block_chars(blk: dict[str, Any]) -> int:
+        try:
+            return len(json.dumps(blk, ensure_ascii=False))
+        except Exception:
+            return 4096
 
     for idx in range(1, end_idx):
         msg = messages[idx]
         if not isinstance(msg, dict):
             continue
+        role = str(msg.get("role") or "").lower()
         content = msg.get("content")
         if isinstance(content, str):
-            limit = max_tool_result_chars if aggressive else max_tool_result_chars * 2
+            limit = max_tool_result_chars if (aggressive or role == "tool") else max_tool_result_chars * 2
             if len(content) > limit:
                 reclaimed += len(content) - limit
                 msg["content"] = content[:limit] + stub_note
         elif isinstance(content, list):
+            new_blocks: list[Any] = []
             for block in content:
                 if not isinstance(block, dict):
+                    new_blocks.append(block)
                     continue
                 btype = block.get("type")
+                if _is_image_block(block):
+                    orig_size = _estimate_block_chars(block)
+                    reclaimed += max(1, orig_size - len(img_stub_note))
+                    new_blocks.append({"type": "text", "text": img_stub_note})
+                    continue
                 if btype == "tool_result":
                     sub = block.get("content")
                     if isinstance(sub, str) and len(sub) > max_tool_result_chars:
                         reclaimed += len(sub) - max_tool_result_chars
                         block["content"] = sub[:max_tool_result_chars] + stub_note
                     elif isinstance(sub, list):
+                        new_sub: list[Any] = []
                         for item in sub:
+                            if isinstance(item, dict) and _is_image_block(item):
+                                orig_size = _estimate_block_chars(item)
+                                reclaimed += max(1, orig_size - len(img_stub_note))
+                                new_sub.append({"type": "text", "text": img_stub_note})
+                                continue
                             if isinstance(item, dict) and isinstance(item.get("text"), str):
                                 txt = item["text"]
                                 if len(txt) > max_tool_result_chars:
                                     reclaimed += len(txt) - max_tool_result_chars
                                     item["text"] = txt[:max_tool_result_chars] + stub_note
-                elif aggressive and btype in ("text", "thinking"):
+                            new_sub.append(item)
+                        block["content"] = new_sub
+                elif (aggressive or role == "tool") and btype in ("text", "thinking"):
                     key = "text" if btype == "text" else "thinking"
                     txt = block.get(key)
                     if isinstance(txt, str) and len(txt) > max_tool_result_chars:
                         reclaimed += len(txt) - max_tool_result_chars
                         block[key] = txt[:max_tool_result_chars] + stub_note
+                new_blocks.append(block)
+            msg["content"] = new_blocks
 
-    # Also ensure max_tokens leaves room when retrying after overflow
-    if isinstance(pruned.get("max_tokens"), int) and pruned["max_tokens"] > 4096:
-        pruned["max_tokens"] = 4096
+    # Also ensure max_tokens / max_completion_tokens leaves room when retrying after overflow
+    for tok_key in ("max_tokens", "max_completion_tokens"):
+        if isinstance(pruned.get(tok_key), int) and pruned[tok_key] > 4096:
+            pruned[tok_key] = 4096
 
     return pruned, reclaimed
 
@@ -501,6 +557,8 @@ async def health(request: Request) -> Response:
             "engine": ACTIVE_ENGINE,
             "reasoning_effort": PROXY_REASONING_EFFORT,
             "mtp_enabled": PROXY_MTP_ENABLED,
+            "vision_enabled": PROXY_VISION_ENABLED,
+            "mmproj_offload": PROXY_MMPROJ_OFFLOAD,
             "slot_ctx_size": PROXY_SLOT_CTX_SIZE,
             "auto_prune_overflow": PROXY_AUTO_PRUNE_OVERFLOW,
             "idle_seconds": round(idle_seconds(), 1),
@@ -721,6 +779,165 @@ async def anthropic_messages(request: Request) -> Response:
     elapsed_ms = int((time.monotonic() - t0) * 1000)
     logger.info(
         "POST /v1/messages stream=false orig_model=%s->%s tools=%d status=%d latency_ms=%d",
+        orig_model,
+        SERVED_MODEL_NAME,
+        tools_count,
+        upstream_resp.status_code,
+        elapsed_ms,
+    )
+    return Response(
+        content=upstream_resp.content,
+        status_code=upstream_resp.status_code,
+        headers=_filter_response_headers(upstream_resp.headers),
+        media_type=upstream_resp.headers.get("content-type", "application/json"),
+    )
+
+
+@app.post("/v1/chat/completions")
+async def openai_chat_completions(request: Request) -> Response:
+    """First-class OpenAI Chat Completions route with model mapping, live reasoning, and image/context overflow self-heal."""
+    if not _is_authorized(request):
+        return _unauthorized_response()
+
+    touch_activity()
+    assert _client is not None
+    t0 = time.monotonic()
+    raw_body = await request.body()
+    try:
+        payload = json.loads(raw_body)
+    except json.JSONDecodeError:
+        return JSONResponse(
+            status_code=400,
+            content={"error": {"type": "invalid_request_error", "message": "Invalid JSON body"}},
+        )
+    if not isinstance(payload, dict):
+        return JSONResponse(
+            status_code=400,
+            content={"error": {"type": "invalid_request_error", "message": "Request body must be a JSON object"}},
+        )
+
+    orig_model = payload.get("model", "")
+    is_stream = bool(payload.get("stream", False))
+    tools_count = len(payload.get("tools", [])) if isinstance(payload.get("tools"), list) else 0
+    normalized = _normalize_openai_payload(payload)
+    upstream_headers = _build_upstream_headers(request, is_json=True)
+    attempt_plans = [(False, 0, 0), (False, 6, 1200), (True, 3, 400)]
+    max_attempts = len(attempt_plans) if PROXY_AUTO_PRUNE_OVERFLOW else 1
+
+    if is_stream:
+        candidate = normalized
+        last_err_body = b""
+        last_status = 500
+        last_ct = "application/json"
+
+        for idx in range(max_attempts):
+            if idx > 0:
+                aggressive, keep_recent, max_chars = attempt_plans[idx]
+                candidate, reclaimed = _prune_payload_for_context_overflow(
+                    candidate,
+                    keep_recent=keep_recent,
+                    max_tool_result_chars=max_chars,
+                    aggressive=aggressive,
+                )
+                if reclaimed <= 0:
+                    break
+                logger.warning(
+                    "Context overflow self-heal pass %d (aggressive=%s): reclaimed %d chars; retrying /v1/chat/completions",
+                    idx,
+                    aggressive,
+                    reclaimed,
+                )
+
+            encoded_try = json.dumps(candidate, ensure_ascii=False).encode("utf-8")
+            req = _client.build_request(
+                "POST",
+                "/v1/chat/completions",
+                headers=upstream_headers,
+                content=encoded_try,
+            )
+            upstream_resp = await _client.send(req, stream=True)
+            resp_headers = _filter_response_headers(upstream_resp.headers)
+            resp_headers["Cache-Control"] = "no-cache"
+            resp_headers["X-Accel-Buffering"] = "no"
+
+            if upstream_resp.status_code < 400:
+                async def _openai_stream_generator(resp: httpx.Response = upstream_resp) -> AsyncIterator[bytes]:
+                    try:
+                        async for chunk in resp.aiter_raw():
+                            if chunk:
+                                touch_activity()
+                                yield chunk
+                    finally:
+                        await resp.aclose()
+                        elapsed_ms = int((time.monotonic() - t0) * 1000)
+                        logger.info(
+                            "POST /v1/chat/completions stream=true orig_model=%s->%s tools=%d status=%d latency_ms=%d",
+                            orig_model,
+                            SERVED_MODEL_NAME,
+                            tools_count,
+                            resp.status_code,
+                            elapsed_ms,
+                        )
+
+                return StreamingResponse(
+                    _openai_stream_generator(),
+                    status_code=upstream_resp.status_code,
+                    headers=resp_headers,
+                    media_type=upstream_resp.headers.get("content-type", "text/event-stream"),
+                )
+
+            last_err_body = await upstream_resp.aread()
+            last_status = upstream_resp.status_code
+            last_ct = upstream_resp.headers.get("content-type", "application/json")
+            await upstream_resp.aclose()
+            if not (PROXY_AUTO_PRUNE_OVERFLOW and _is_context_overflow_error(last_status, last_err_body)):
+                break
+
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        logger.warning(
+            "POST /v1/chat/completions stream=true orig_model=%s tools=%d status=%d latency_ms=%d detail=%s",
+            orig_model,
+            tools_count,
+            last_status,
+            elapsed_ms,
+            last_err_body.decode("utf-8", errors="ignore")[:300],
+        )
+        return Response(content=last_err_body, status_code=last_status, media_type=last_ct)
+
+    # Non-streaming OpenAI chat completions (with identical overflow self-heal)
+    candidate = normalized
+    upstream_resp = None
+    for idx in range(max_attempts):
+        if idx > 0:
+            aggressive, keep_recent, max_chars = attempt_plans[idx]
+            candidate, reclaimed = _prune_payload_for_context_overflow(
+                candidate,
+                keep_recent=keep_recent,
+                max_tool_result_chars=max_chars,
+                aggressive=aggressive,
+            )
+            if reclaimed <= 0:
+                break
+            logger.warning(
+                "Context overflow self-heal pass %d (non-stream /v1/chat/completions): reclaimed %d chars; retrying",
+                idx,
+                reclaimed,
+            )
+        encoded_try = json.dumps(candidate, ensure_ascii=False).encode("utf-8")
+        upstream_resp = await _client.post(
+            "/v1/chat/completions",
+            headers=upstream_headers,
+            content=encoded_try,
+        )
+        if upstream_resp.status_code < 400 or not (
+            PROXY_AUTO_PRUNE_OVERFLOW and _is_context_overflow_error(upstream_resp.status_code, upstream_resp.content)
+        ):
+            break
+
+    assert upstream_resp is not None
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+    logger.info(
+        "POST /v1/chat/completions stream=false orig_model=%s->%s tools=%d status=%d latency_ms=%d",
         orig_model,
         SERVED_MODEL_NAME,
         tools_count,

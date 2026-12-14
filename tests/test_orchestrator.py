@@ -2256,3 +2256,439 @@ def test_parallel_default_auto_workspace_dry_run(
     )
     assert proc.returncode == 0, proc.stderr
     assert "workspace=auto-" in proc.stdout
+
+
+def test_auth_proxy_openai_chat_completions_parity_and_image_overflow_prune(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    import httpx
+    from fastapi.testclient import TestClient
+
+    monkeypatch.setenv("PROXY_API_KEY", "test_secret_key_for_proxy_123456")
+    monkeypatch.setenv("UPSTREAM_API_KEY", "test_secret_key_for_proxy_123456")
+    monkeypatch.setenv("SERVED_MODEL_NAME", "qwen4-35b-a3b")
+    monkeypatch.setenv("PROXY_REASONING_EFFORT", "low")
+    monkeypatch.setenv("PROXY_MAX_OUTPUT_TOKENS", "4096")
+    monkeypatch.setenv("PROXY_VISION_ENABLED", "1")
+    monkeypatch.setenv("PROXY_MMPROJ_OFFLOAD", "0")
+
+    import importlib
+
+    sys.path.insert(0, str(ROOT / "colab"))
+    import auth_compat_proxy
+
+    importlib.reload(auth_compat_proxy)
+
+    seen_bodies: list[dict] = []
+
+    def _mock_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok"})
+        if request.url.path == "/v1/chat/completions":
+            body = json.loads(request.content.decode("utf-8"))
+            seen_bodies.append(body)
+            # First call simulates context overflow due to old base64 screenshot
+            if len(seen_bodies) == 1:
+                return httpx.Response(
+                    400,
+                    json={"error": {"message": "request exceeds the available context size"}},
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "id": "chatcmpl-1",
+                    "object": "chat.completion",
+                    "model": body["model"],
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                },
+            )
+        return httpx.Response(404)
+
+    mock_client = httpx.AsyncClient(
+        base_url="http://127.0.0.1:18081",
+        transport=httpx.MockTransport(_mock_handler),
+    )
+
+    auth_headers = {"Authorization": "Bearer test_secret_key_for_proxy_123456"}
+    with TestClient(auth_compat_proxy.app) as tc:
+        auth_compat_proxy._client = mock_client
+
+        # Unauthenticated rejected
+        r401 = tc.post("/v1/chat/completions", json={"model": "any", "messages": []})
+        assert r401.status_code == 401
+
+        # /health reports vision metadata
+        rh = tc.get("/health", headers=auth_headers)
+        assert rh.status_code == 200
+        hdata = rh.json()
+        assert hdata["vision_enabled"] is True
+        assert hdata["mmproj_offload"] is False
+
+        # Build payload with old base64 screenshot + oversized tool result + recent turns
+        big_b64 = "A" * 50000
+        messages = [
+            {"role": "system", "content": "You are Qwen4."},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Old screenshot"},
+                    {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{big_b64}"}},
+                ],
+            },
+            {"role": "tool", "content": "X" * 5000},
+            *[
+                {"role": "user" if i % 2 == 0 else "assistant", "content": f"recent turn {i}"}
+                for i in range(6)
+            ],
+        ]
+        r200 = tc.post(
+            "/v1/chat/completions",
+            headers=auth_headers,
+            json={"model": "alias-name", "max_tokens": 99999, "messages": messages},
+        )
+        assert r200.status_code == 200
+        assert len(seen_bodies) == 2
+
+        # First call normalized model, capped max_tokens, injected live reasoning_effort
+        first = seen_bodies[0]
+        assert first["model"] == "qwen4-35b-a3b"
+        assert first["max_tokens"] == 4096
+        assert first["chat_template_kwargs"]["reasoning_effort"] == "low"
+
+        # Second call pruned the old base64 image & old bulky tool output
+        second = seen_bodies[1]
+        old_user_blocks = second["messages"][1]["content"]
+        assert all(b.get("type") == "text" for b in old_user_blocks)
+        assert any("earlier image omitted" in b.get("text", "") for b in old_user_blocks)
+        assert len(second["messages"][2]["content"]) < 2000
+
+    # Also verify Anthropic-format image block pruning directly
+    anth_payload = {
+        "messages": [
+            {"role": "user", "content": "initial task"},
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "t1",
+                        "content": [
+                            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "B" * 20000}}
+                        ],
+                    }
+                ],
+            },
+            *[{"role": "assistant" if i % 2 == 0 else "user", "content": f"m{i}"} for i in range(6)],
+        ]
+    }
+    pruned_anth, reclaimed_anth = auth_compat_proxy._prune_payload_for_context_overflow(
+        anth_payload, keep_recent=6, max_tool_result_chars=1200, aggressive=False
+    )
+    assert reclaimed_anth > 15000
+    inner = pruned_anth["messages"][1]["content"][0]["content"]
+    assert inner[0]["type"] == "text"
+    assert "earlier image omitted" in inner[0]["text"]
+
+
+def test_colab_vision_config_vram_autofix_and_llama_cmd(tmp_path: Path) -> None:
+    import colab_config
+
+    sys.path.insert(0, str(ROOT / "colab"))
+    import launch_server
+
+    # L4 with vision=True defaults to CPU mmproj (--no-mmproj-offload) -> 0 VRAM overhead
+    l4_text = colab_config.resolve_config(cli_overrides={"profile": "pro-l4-24gb", "vision": False}, env_dict={})
+    l4_vis = colab_config.resolve_config(cli_overrides={"profile": "pro-l4-24gb", "vision": True}, env_dict={})
+    assert l4_vis.vision is True
+    assert l4_vis.mmproj_offload is False
+    est_text = colab_config.estimate_vram_and_speed(l4_text)
+    est_vis_cpu = colab_config.estimate_vram_and_speed(l4_vis)
+    assert est_vis_cpu["estimated_vram_gb"] == est_text["estimated_vram_gb"]
+    assert est_vis_cpu["status"] in ("SAFE", "TIGHT")
+
+    # Forcing GPU offload on L4 adds VRAM and auto_fix_config repairs it back to CPU
+    l4_vis_gpu = colab_config.resolve_config(
+        cli_overrides={"profile": "pro-l4-24gb", "vision": True, "mmproj_offload": True},
+        env_dict={},
+    )
+    est_vis_gpu = colab_config.estimate_vram_and_speed(l4_vis_gpu)
+    assert est_vis_gpu["estimated_vram_gb"] > est_vis_cpu["estimated_vram_gb"]
+    fixed_l4, fixes = colab_config.auto_fix_config(l4_vis_gpu)
+    assert fixed_l4.mmproj_offload is False
+    assert any("mmproj" in f.lower() for f in fixes)
+
+    # A100 40GB defaults to mmproj_offload=True and stays SAFE
+    a100_vis = colab_config.resolve_config(cli_overrides={"profile": "pro-a100-40gb", "vision": True}, env_dict={})
+    assert a100_vis.mmproj_offload is True
+    assert colab_config.estimate_vram_and_speed(a100_vis)["status"] == "SAFE"
+
+    # CLI preview includes --vision
+    preview = colab_config.build_cli_preview(l4_vis)
+    assert "--vision" in preview
+
+    # launch_server.build_llama_server_cmd emits --mmproj and respects mmproj_offload
+    cfg_raw = colab_config.load_profiles()
+    cmd_cpu = launch_server.build_llama_server_cmd(
+        Path("/bin/llama-server"),
+        Path("/models/m.gguf"),
+        cfg_raw["profiles"]["pro-l4-24gb"],
+        cfg_raw["defaults"],
+        "secret",
+        mmproj_path=Path("/models/mmproj-F16.gguf"),
+        mmproj_offload=False,
+    )
+    assert "--mmproj" in cmd_cpu and "/models/mmproj-F16.gguf" in cmd_cpu
+    assert "--no-mmproj-offload" in cmd_cpu
+
+    cmd_gpu = launch_server.build_llama_server_cmd(
+        Path("/bin/llama-server"),
+        Path("/models/m.gguf"),
+        cfg_raw["profiles"]["pro-a100-40gb"],
+        cfg_raw["defaults"],
+        "secret",
+        mmproj_path=Path("/models/mmproj-F16.gguf"),
+        mmproj_offload=True,
+    )
+    assert "--mmproj" in cmd_gpu
+    assert "--no-mmproj-offload" not in cmd_gpu
+
+
+def test_local_bridge_hot_reloads_env_and_redacts_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+    from fastapi.testclient import TestClient
+
+    import local_bridge
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("COLAB_API_BASE_URL=https://replace-with-your-tunnel.trycloudflare.com\n", encoding="utf-8")
+
+    # Refuse non-loopback bind host
+    monkeypatch.setenv("LOCAL_BRIDGE_HOST", "0.0.0.0")
+    with pytest.raises(ValueError, match="non-loopback"):
+        local_bridge.resolve_bridge_endpoint(env_file)
+    monkeypatch.delenv("LOCAL_BRIDGE_HOST", raising=False)
+
+    forwarded: list[tuple[str, str]] = []
+
+    def _upstream_mock(request: httpx.Request) -> httpx.Response:
+        forwarded.append((str(request.url), request.headers.get("authorization", "")))
+        if request.url.path == "/v1/chat/completions":
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n\n',
+            )
+        return httpx.Response(200, json={"object": "list", "data": [{"id": "qwen4-35b-a3b"}]})
+
+    app = local_bridge.create_bridge_app(
+        env_file,
+        bridge_url="http://127.0.0.1:4141",
+        transport=httpx.MockTransport(_upstream_mock),
+    )
+
+    with TestClient(app) as tc:
+        # Unconfigured state -> 503 + status shows unconfigured
+        st0 = tc.get("/bridge/status")
+        assert st0.status_code == 200
+        assert st0.json()["upstream_configured"] is False
+        assert tc.get("/v1/models").status_code == 503
+
+        # Write tunnel #1 to .env -> hot-reloads immediately, injects Bearer key, never leaks key
+        key1 = "qwen4_super_secret_key_alpha_123456"
+        env_file.write_text(
+            f"COLAB_API_BASE_URL=https://tunnel-one.trycloudflare.com\n"
+            f"COLAB_API_KEY={key1}\n"
+            f"COLAB_SERVED_MODEL=qwen4-35b-a3b\n",
+            encoding="utf-8",
+        )
+        st1 = tc.get("/bridge/status")
+        assert st1.status_code == 200
+        assert st1.json()["upstream_configured"] is True
+        assert st1.json()["upstream_base_url"] == "https://tunnel-one.trycloudflare.com"
+        assert key1 not in st1.text
+
+        rm1 = tc.post("/v1/chat/completions", json={"model": "qwen4-35b-a3b", "stream": True, "messages": []})
+        assert rm1.status_code == 200
+        assert "data: [DONE]" in rm1.text
+        assert forwarded[-1] == ("https://tunnel-one.trycloudflare.com/v1/chat/completions", f"Bearer {key1}")
+
+        # Rotate tunnel #2 in .env (force size/mtime change) -> routes immediately without restart
+        key2 = "qwen4_super_secret_key_beta_987654321"
+        env_file.write_text(
+            f"COLAB_API_BASE_URL=https://tunnel-two-rotated.trycloudflare.com\n"
+            f"COLAB_API_KEY={key2}\n"
+            f"COLAB_SERVED_MODEL=qwen4-35b-a3b\n",
+            encoding="utf-8",
+        )
+        rm2 = tc.get("/v1/models")
+        assert rm2.status_code == 200
+        assert forwarded[-1] == ("https://tunnel-two-rotated.trycloudflare.com/v1/models", f"Bearer {key2}")
+
+
+def test_opencode_setup_merge_protocols_and_remove() -> None:
+    import opencode_setup
+
+    existing = {
+        "$schema": "https://opencode.ai/config.json",
+        "instructions": ["AGENTS.md"],
+        "mcp": {"servers": {"rea": {"type": "local", "command": ["rea", "mcp"]}}},
+    }
+
+    overlay_both = opencode_setup.build_opencode_overlay(
+        bridge_url="http://127.0.0.1:4141",
+        served_model="qwen4-35b-a3b",
+        protocol="both",
+        ctx_size=131072,
+        include_playwright=True,
+        read_only_agent=True,
+    )
+    merged = opencode_setup.merge_opencode_config(existing, overlay_both)
+
+    # Preserves existing keys & MCP servers
+    assert merged["instructions"] == ["AGENTS.md"]
+    assert "rea" in merged["mcp"]["servers"]
+    assert merged["mcp"]["servers"]["playwright"]["codemode"] is False
+
+    # Adds both OpenAI and Anthropic providers pointing to the local bridge
+    assert merged["providers"]["qwen4"]["package"] == "@opencode/ai/providers/openai-compatible"
+    assert merged["providers"]["qwen4"]["settings"]["baseURL"] == "http://127.0.0.1:4141/v1"
+    assert "image" in merged["providers"]["qwen4"]["models"]["qwen4-35b-a3b"]["capabilities"]["input"]
+    assert merged["providers"]["qwen4-anthropic"]["package"] == "@opencode/ai/providers/anthropic-compatible"
+    assert merged["providers"]["qwen4-anthropic"]["settings"]["baseURL"] == "http://127.0.0.1:4141"
+    assert merged["agents"]["qwen-worker"]["permission"]["edit"] == "deny"
+
+    # Remove strips only qwen4/qwen4-anthropic/qwen-worker
+    cleaned, removed = opencode_setup.remove_qwen4_from_config(merged)
+    assert set(removed) == {"providers.qwen4", "providers.qwen4-anthropic", "agents.qwen-worker"}
+    assert "providers" not in cleaned
+    assert "agents" not in cleaned
+    assert "rea" in cleaned["mcp"]["servers"]
+    assert "playwright" in cleaned["mcp"]["servers"]
+
+
+def test_dispatch_opencode_harness_dry_run_telemetry_and_watch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    import subprocess
+    import types
+
+    import dispatch
+    import parallel_dispatch
+    import watch
+
+    # 1. Dry-run with --harness opencode
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    env_file = tmp_path / ".env"
+    env_file.write_text("COLAB_PROFILE=pro-l4-24gb\n", encoding="utf-8")
+    env = os.environ.copy()
+    env["QWEN4_WORKSPACES_FILE"] = str(tmp_path / "workspaces.json")
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "dispatch.py"),
+            "--env-file",
+            str(env_file),
+            "--harness",
+            "opencode",
+            "--opencode-protocol",
+            "openai",
+            "--task-name",
+            "oc-smoke",
+            "--test-cmd",
+            "pytest -q",
+            "--dry-run",
+            "--task",
+            "Create sandbox/oc_smoke.py implementing greet(name: str) -> str and add unit tests.",
+        ],
+        cwd=str(repo),
+        text=True,
+        capture_output=True,
+        env=env,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "Harness  : opencode (protocol=openai" in proc.stdout
+    assert "Sandbox  : host" in proc.stdout
+    assert "Test cmd : (host) pytest -q" in proc.stdout
+    assert "opencode --standalone run --format json --archived --auto" in proc.stdout
+
+    # 2. Telemetry extraction from OpenCode --format json NDJSON
+    oc_lines = [
+        json.dumps({"type": "step_start", "timestamp": 1000, "sessionID": "ses_1", "part": {"type": "step-start"}}),
+        json.dumps({
+            "type": "tool_use",
+            "timestamp": 1200,
+            "sessionID": "ses_1",
+            "part": {"type": "tool", "tool": "read", "state": {"status": "completed", "input": {"filePath": "a.py"}}},
+        }),
+        json.dumps({
+            "type": "tool_use",
+            "timestamp": 1400,
+            "sessionID": "ses_1",
+            "part": {"type": "tool", "tool": "bash", "state": {"status": "error", "input": {"command": "false"}, "error": "exit 1"}},
+        }),
+        json.dumps({
+            "type": "text",
+            "timestamp": 1800,
+            "sessionID": "ses_1",
+            "part": {"type": "text", "text": "Implemented feature cleanly.\n\nREPORT COMPLETE"},
+        }),
+        json.dumps({
+            "type": "step_finish",
+            "timestamp": 2000,
+            "sessionID": "ses_1",
+            "part": {
+                "type": "step-finish",
+                "reason": "stop",
+                "tokens": {"input": 100, "output": 40, "cache": {"read": 300, "write": 0}},
+            },
+        }),
+    ]
+    tel = dispatch.extract_stream_telemetry(oc_lines)
+    assert tel["parse_ok"] is True
+    assert tel["harness"] == "opencode"
+    assert tel["num_turns"] == 1
+    assert tel["tool_calls"] == 2
+    assert tel["tool_fails"] == 1
+    assert tel["duration_ms"] == 1000
+    assert tel["usage"]["input_tokens"] == 100
+    assert tel["usage"]["output_tokens"] == 40
+    assert tel["usage"]["cache_read_input_tokens"] == 300
+    assert tel["cache_hit_pct"] == 75.0
+    assert "REPORT COMPLETE" in tel["result"]
+
+    # 3. watch.format_stream_event renders OpenCode events cleanly
+    rendered = []
+    for ln in oc_lines:
+        rendered.extend(watch.format_stream_event(ln, show_all=True, color=False))
+    joined = "\n".join(rendered)
+    assert "read" in joined and "a.py" in joined
+    assert "!ERR" in joined
+    assert "REPORT COMPLETE" in joined
+    assert "[STEP]" in joined
+
+    # 4. parallel_dispatch forwards --harness
+    captured: dict[str, object] = {}
+
+    def _fake_run(cmd, **_kw):
+        captured["cmd"] = cmd
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(parallel_dispatch.subprocess, "run", _fake_run)
+    parallel_dispatch.run_single_task(
+        "python",
+        env_file,
+        {"task_name": "oc-par", "task": "Implement feature."},
+        ".",
+        True,
+        harness="opencode",
+    )
+    assert "--harness" in captured["cmd"]
+    assert "opencode" in captured["cmd"]

@@ -60,6 +60,8 @@ ALLOWED_GPUS = ("T4", "L4", "A100", "H100", "G4")
 ALLOWED_LAZY_MODES = ("on", "off", "auto")
 ALLOWED_REASONING_EFFORTS = ("low", "high", "xhigh", "off", "auto")
 ALLOWED_KV_TYPES = ("q8_0", "q4_0", "f16")
+DEFAULT_MMPROJ_FILE = "mmproj-F16.gguf"
+MMPROJ_VRAM_GB = 1.2
 
 # Keys managed by `config set` / `config reset` / TUI (never touches secrets or WORKSPACE_DIR)
 OVERRIDE_ENV_KEYS = (
@@ -81,6 +83,9 @@ OVERRIDE_ENV_KEYS = (
     "COLAB_TOP_K",
     "COLAB_PRESENCE_PENALTY",
     "COLAB_USE_VLLM",
+    "COLAB_VISION",
+    "COLAB_MMPROJ_FILE",
+    "COLAB_MMPROJ_OFFLOAD",
     "COLAB_SESSION",
     "COLAB_IDLE_TIMEOUT_MINUTES",
 )
@@ -106,6 +111,9 @@ class EffectiveColabConfig:
     top_k: int
     presence_penalty: float
     use_vllm: bool
+    vision: bool = False
+    mmproj_file: str = DEFAULT_MMPROJ_FILE
+    mmproj_offload: bool = False
     session: str = "qwen4-worker"
     idle_timeout_minutes: int = 0
     engram_in_vram: bool = False
@@ -132,6 +140,9 @@ class EffectiveColabConfig:
             "COLAB_TOP_K": str(self.top_k),
             "COLAB_PRESENCE_PENALTY": str(self.presence_penalty),
             "COLAB_USE_VLLM": "1" if self.use_vllm else "0",
+            "COLAB_VISION": "1" if self.vision else "0",
+            "COLAB_MMPROJ_FILE": self.mmproj_file,
+            "COLAB_MMPROJ_OFFLOAD": "1" if self.mmproj_offload else "0",
             "COLAB_SESSION": self.session,
             "COLAB_IDLE_TIMEOUT_MINUTES": str(self.idle_timeout_minutes),
         }
@@ -341,6 +352,15 @@ def resolve_config(
     top_k = int(pick("top_k", "COLAB_TOP_K", sampling["top_k"]))
     presence_penalty = float(pick("presence_penalty", "COLAB_PRESENCE_PENALTY", sampling["presence_penalty"]))
     use_vllm = _parse_bool(pick("use_vllm", "COLAB_USE_VLLM", False, tied_to_profile=True))
+    vision_cfg = defaults.get("vision") or {}
+    vision = _parse_bool(pick("vision", "COLAB_VISION", vision_cfg.get("enabled", False)))
+    mmproj_file = str(
+        pick("mmproj_file", "COLAB_MMPROJ_FILE", prof.get("mmproj_file") or vision_cfg.get("mmproj_file", DEFAULT_MMPROJ_FILE))
+    ).strip() or DEFAULT_MMPROJ_FILE
+    default_mmproj_offload = bool(prof.get("mmproj_offload", gpu in ("A100", "H100")))
+    mmproj_offload = _parse_bool(
+        pick("mmproj_offload", "COLAB_MMPROJ_OFFLOAD", default_mmproj_offload, tied_to_profile=True)
+    )
     session = str(pick("session", "COLAB_SESSION", "qwen4-worker"))
     raw_idle = pick("idle_timeout_minutes", "COLAB_IDLE_TIMEOUT_MINUTES", 0)
     idle_timeout_minutes = max(0, int(round(float(raw_idle))))
@@ -367,6 +387,9 @@ def resolve_config(
         top_k=top_k,
         presence_penalty=presence_penalty,
         use_vllm=use_vllm,
+        vision=vision,
+        mmproj_file=mmproj_file,
+        mmproj_offload=mmproj_offload,
         session=session,
         idle_timeout_minutes=idle_timeout_minutes,
         engram_in_vram=engram_in_vram,
@@ -436,7 +459,8 @@ def estimate_vram_and_speed(cfg: EffectiveColabConfig) -> dict[str, Any]:
         ub_scale = (cfg.ubatch_size / 512.0) ** 1.5
         compute_buf_gb = 0.25 * ub_scale
         mtp_buf_gb = (0.70 * ub_scale) if cfg.enable_mtp else 0.0
-        est_vram = weights_gb + kv_gb + compute_buf_gb + mtp_buf_gb
+        mmproj_vram_gb = MMPROJ_VRAM_GB if (cfg.vision and cfg.mmproj_offload) else 0.0
+        est_vram = weights_gb + kv_gb + compute_buf_gb + mtp_buf_gb + mmproj_vram_gb
         if cfg.engram_in_vram:
             est_vram += engram_gb
 
@@ -525,6 +549,9 @@ def auto_fix_config(cfg: EffectiveColabConfig) -> tuple[EffectiveColabConfig, li
     enable_mtp = cfg.enable_mtp
     mtp_draft_max = cfg.mtp_draft_max
     reasoning_effort = cfg.reasoning_effort
+    vision = cfg.vision
+    mmproj_file = cfg.mmproj_file or DEFAULT_MMPROJ_FILE
+    mmproj_offload = cfg.mmproj_offload
     session = re.sub(r"[^A-Za-z0-9_-]+", "-", (cfg.session or "").strip()).strip("-") or "qwen4-worker"
 
     if use_vllm and not gpu_supports_vllm_fp8(gpu, high_mem, profile):
@@ -554,6 +581,9 @@ def auto_fix_config(cfg: EffectiveColabConfig) -> tuple[EffectiveColabConfig, li
         if ctx_size > 32768:
             ctx_size = 32768
             fixes.append("Capped ctx_size to 32768 for T4 16GB")
+        if vision and mmproj_offload:
+            mmproj_offload = False
+            fixes.append("Disabled mmproj GPU offload on T4 (--no-mmproj-offload saves ~1.2 GiB VRAM)")
     elif gpu in ("L4", "G4"):
         if ubatch_size > 512:
             ubatch_size = 512
@@ -567,6 +597,9 @@ def auto_fix_config(cfg: EffectiveColabConfig) -> tuple[EffectiveColabConfig, li
         if parallel > 2:
             parallel = 2
             fixes.append("Capped parallel slots to 2 for L4 24GB")
+        if vision and mmproj_offload:
+            mmproj_offload = False
+            fixes.append("Disabled mmproj GPU offload on L4 (--no-mmproj-offload prevents OOM on 24GB VRAM)")
     elif gpu == "A100" and not high_mem and profile != "ultra-a100-80gb":
         if QUANT_CATALOG.get(quant, {}).get("weights_gb", 99) > 29.0:
             quant = "UD-Q6_K_XL"
@@ -595,13 +628,20 @@ def auto_fix_config(cfg: EffectiveColabConfig) -> tuple[EffectiveColabConfig, li
             "top_k": cfg.top_k,
             "presence_penalty": cfg.presence_penalty,
             "use_vllm": use_vllm,
+            "vision": vision,
+            "mmproj_file": mmproj_file,
+            "mmproj_offload": mmproj_offload,
             "session": session,
             "idle_timeout_minutes": max(0, int(cfg.idle_timeout_minutes)),
         },
         env_dict={},
     )
-    # Final safety pass: if still OOM_RISK, drop ubatch / ctx / kv until safe
+    # Final safety pass: if still OOM_RISK, drop mmproj offload / ubatch / ctx / kv until safe
     est = estimate_vram_and_speed(rebuilt)
+    if est["status"] == "OOM_RISK" and not rebuilt.use_vllm and rebuilt.vision and rebuilt.mmproj_offload:
+        rebuilt.mmproj_offload = False
+        fixes.append("Moved vision mmproj projector to CPU (--no-mmproj-offload) to stay within VRAM")
+        est = estimate_vram_and_speed(rebuilt)
     if est["status"] == "OOM_RISK" and not rebuilt.use_vllm:
         rebuilt.ubatch_size = 256
         rebuilt.cache_kv = "q4_0"
@@ -630,6 +670,13 @@ def build_cli_preview(cfg: EffectiveColabConfig) -> str:
         parts.append("--use-vllm")
     elif cfg.quant != prof["quant_dir"]:
         parts.extend(["--quant", cfg.quant])
+    if cfg.vision:
+        parts.append("--vision")
+        prof_mmproj_offload = bool(prof.get("mmproj_offload", cfg.gpu in ("A100", "H100")))
+        if cfg.mmproj_offload != prof_mmproj_offload:
+            parts.append("--mmproj-offload" if cfg.mmproj_offload else "--no-mmproj-offload")
+        if cfg.mmproj_file != DEFAULT_MMPROJ_FILE:
+            parts.extend(["--mmproj-file", cfg.mmproj_file])
     if cfg.ctx_size != prof["ctx_size"]:
         parts.extend(["--ctx-size", str(cfg.ctx_size)])
     if cfg.parallel != prof["parallel"]:

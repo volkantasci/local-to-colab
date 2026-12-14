@@ -212,6 +212,76 @@ def format_stream_event(
             f"turns={turns} time={dur_s:.1f}s tokens=in:{inp_t}+cache:{cache_t}/out:{out_t}"
         )
 
+    # OpenCode `--format json` events
+    elif etype == "step_start" and show_all:
+        init_label = _paint("[step]", FG["cyan"], color)
+        out.append(f"{prefix}{ts}  {init_label} session={obj.get('sessionID', '?')}")
+
+    elif etype == "tool_use" and isinstance(obj.get("part"), dict):
+        part = obj["part"]
+        raw_name = str(part.get("tool") or "tool")
+        norm_name = {
+            "bash": "Bash",
+            "shell": "Bash",
+            "read": "Read",
+            "write": "Write",
+            "edit": "Edit",
+            "grep": "Grep",
+            "glob": "Glob",
+            "list": "LS",
+        }.get(raw_name.lower(), raw_name)
+        state = part.get("state") if isinstance(part.get("state"), dict) else {}
+        inp = state.get("input") if isinstance(state.get("input"), dict) else {}
+        is_err = state.get("status") == "error" or bool(state.get("error"))
+        is_mutation = norm_name in ("Write", "Edit", "MultiEdit")
+        if is_err:
+            err_label = _paint("!ERR ", FG["bright_red"], color)
+            detail = _short(str(state.get("error") or state.get("output") or norm_name), 180)
+            out.append(f"{prefix}{ts}  {err_label} {norm_name}: {detail}")
+        elif show_all or is_mutation:
+            raw_label = TOOL_LABELS.get(norm_name, f"{norm_name[:5]:<5}")
+            label = _paint(raw_label, _tool_color(norm_name), color)
+            if "command" in inp:
+                detail = _short(inp["command"], 140)
+            elif "filePath" in inp:
+                detail = str(inp["filePath"])
+            elif "file_path" in inp:
+                detail = str(inp["file_path"])
+            elif "path" in inp:
+                detail = str(inp["path"])
+            elif "pattern" in inp:
+                detail = f"pattern={_short(inp['pattern'], 80)}"
+            else:
+                detail = _short(json.dumps(inp, ensure_ascii=False), 120)
+            out.append(f"{prefix}{ts}  {label} {detail}")
+
+    elif etype == "text" and isinstance(obj.get("part"), dict):
+        txt = str(obj["part"].get("text") or "").strip()
+        if txt:
+            qwen_label = _paint("qwen ", BOLD, color)
+            if "REPORT COMPLETE" in txt:
+                txt = _paint(txt, FG["bright_green"], color)
+            out.append(
+                f"{prefix}{ts}  {qwen_label}: {_short(txt, 220 if show_all else 320)}"
+            )
+
+    elif etype == "step_finish" and isinstance(obj.get("part"), dict):
+        part = obj["part"]
+        toks = part.get("tokens") if isinstance(part.get("tokens"), dict) else {}
+        cache_obj = toks.get("cache") if isinstance(toks.get("cache"), dict) else {}
+        reason = part.get("reason", "done")
+        is_err = reason == "error"
+        done_color = FG["bright_red"] if is_err else FG["bright_green"]
+        done_label = _paint("[STEP]", done_color, color)
+        out.append(
+            f"{prefix}{ts}  {done_label} reason={reason} "
+            f"tokens=in:{toks.get('input', 0)}+cache:{cache_obj.get('read', 0)}/out:{toks.get('output', 0)}"
+        )
+
+    elif etype == "error":
+        err_label = _paint("!ERR ", FG["bright_red"], color)
+        out.append(f"{prefix}{ts}  {err_label} {_short(str(obj.get('error') or obj), 180)}")
+
     return out
 
 

@@ -29,8 +29,9 @@ qwen4-worker health
 
 # 3. If Colab Qwen 4 is not running yet (ask/inform the user first since GPU uses compute units):
 qwen4-worker up --here
-#    CLI overrides `.env` on the fly (e.g. --profile, --gpu, --quant, --ctx-size, --reasoning, --no-mtp, --save):
-#    qwen4-worker up --here --profile pro-l4-24gb --ctx-size 98304 --reasoning high
+#    CLI overrides `.env` on the fly (e.g. --profile, --gpu, --quant, --ctx-size, --reasoning, --vision, --no-mtp, --save):
+#    qwen4-worker up --here --profile pro-l4-24gb --vision --no-mmproj-offload
+#    (`--vision` loads mmproj-F16.gguf for screenshots/UI inspection; L4/T4 auto-uses --no-mmproj-offload for 0 VRAM overhead.)
 #    Transient HTTP 503 GPU capacity errors automatically retry with bounded backoff (--provision-retries 5 --provision-wait 20).
 #    Interactive Terminal UI / config inspection:
 #    qwen4-worker tui             # keyboard-first TUI (j/k, Enter, s/a/u/d/g/?/q; --classic for old UI)
@@ -75,6 +76,13 @@ qwen4-worker dispatch \
 
 # For strict read-only codebase audits (flags any accidental file edit):
 qwen4-worker dispatch --read-only --task-name "audit-arch" --task "..."
+
+# Using the host OpenCode harness (native skills, host .venv, Playwright MCP, multimodal vision — no container):
+qwen4-worker dispatch \
+  --harness opencode \
+  --task-name "ui-polish" \
+  --test-cmd ".venv/bin/pytest -q" \
+  --task "C1. Inspect the page via Playwright MCP ... End with REPORT COMPLETE."
 
 # Watch Qwen 4 live in another terminal (read-only; Ctrl+C stops watch only):
 qwen4-worker watch --all          # single newest/active run
@@ -186,6 +194,31 @@ Rules:
 - Remove a completed workspace with `qwen4-worker workspace remove NAME --stop`; this removes
   the registry entry and stops only that workspace's container.
 - `qwen4-worker watch --multi --all` shows all concurrent runs; audit logs stay shared.
+
+## 5d. Host OpenCode Harness & Fixed Local Loopback Bridge (Skills, MCP, Vision)
+
+Instead of bloating the Podman image with browsers or project toolchains, use the **fixed local loopback bridge** (`http://127.0.0.1:4141`) + **OpenCode host harness**:
+
+```bash
+# 1. Start the permanent loopback bridge (auto-started by `qwen4-worker up` / `reconnect`):
+#    Hot-reloads rotating Cloudflare Quick Tunnel URLs & API keys from `.env` automatically.
+qwen4-worker bridge start
+qwen4-worker bridge status
+
+# 2. Wire OpenCode natively (adds `qwen4` provider + `qwen-worker` subagent; non-destructive merge):
+qwen4-worker opencode init --global --protocol openai --playwright
+#    Or project-local, or `--protocol both` to A/B test OpenAI vs Anthropic routes:
+qwen4-worker opencode init --project . --protocol both --playwright
+qwen4-worker opencode status
+
+# 3. Direct OpenCode usage (zero dispatch, zero Podman) OR headless audited dispatch from agy/Claude:
+opencode run --model qwen4/qwen4-35b-a3b "..."
+qwen4-worker dispatch --harness opencode --task-name "feature" --task "..."
+```
+
+- **Protocol choice:** `openai` (`/v1/chat/completions`, default) is the first-class llama.cpp path for Qwen 4 tool calling, live `reasoning_effort`, and `mmproj` multimodal vision. Both `/v1/chat/completions` and `/v1/messages` in the Colab proxy support auth, model rewriting, live reasoning, and image-aware context-overflow pruning.
+- **Vision (`--vision`):** Opt-in via `qwen4-worker up --vision` (or TUI `Profile & GPU` switch). On L4/T4 GPUs, `mmproj_offload` defaults to CPU (`--no-mmproj-offload`) so VRAM stays safe; on A100 GPUs it offloads to GPU.
+- **Podman's role:** Keep `--harness podman` (default) for untrusted repositories or strict rootless filesystem isolation; use `--harness opencode` (or `WORKER_HARNESS=opencode`) when the worker needs host skills, `.venv`, local DBs, or Playwright MCP.
 
 ## 6. Cost Safety (Colab Compute Units)
 

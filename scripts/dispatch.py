@@ -30,6 +30,7 @@ import os
 import queue
 import re
 import secrets
+import shutil
 import signal
 import subprocess
 import sys
@@ -46,6 +47,8 @@ ACTIVE_RUN_FILE = AUDIT_ROOT / ".active_run.json"
 
 sys.path.insert(0, str(SCRIPT_DIR))
 import index_runs  # noqa: E402
+import local_bridge  # noqa: E402
+import opencode_setup  # noqa: E402
 import workspaces  # noqa: E402
 
 FORBIDDEN_PATH_PATTERNS = (
@@ -517,13 +520,27 @@ def detect_report_status(result_text: str) -> str:
 
 
 def extract_stream_telemetry(transcript_lines: list[str]) -> dict[str, Any]:
-    """Extract final result, token usage, turns, tool calls, and tool failures from stream-json NDJSON."""
+    """Extract final result, token usage, turns, tool calls, and tool failures from stream-json NDJSON.
+
+    Supports both Claude Code CLI (`stream-json`) and OpenCode CLI (`opencode run --format json`).
+    """
     tool_calls = 0
     tool_fails = 0
     unparsed_tool_inputs = 0
     unparsed_tool_names: dict[str, int] = {}
     result_event: dict[str, Any] = {}
     last_assistant_text = ""
+
+    # OpenCode --format json accumulators
+    oc_seen = False
+    oc_turns = 0
+    oc_in_tokens = 0
+    oc_out_tokens = 0
+    oc_cache_read = 0
+    oc_first_ts: int | None = None
+    oc_last_ts: int | None = None
+    oc_is_error = False
+    oc_text_parts: list[str] = []
 
     for raw in transcript_lines:
         raw = raw.strip()
@@ -557,6 +574,41 @@ def extract_stream_telemetry(transcript_lines: list[str]) -> dict[str, Any]:
                     tool_fails += 1
         elif etype == "result":
             result_event = obj
+        elif etype in ("step_start", "step_finish", "text", "tool_use", "error") and (
+            "sessionID" in obj or "part" in obj or etype == "error"
+        ):
+            oc_seen = True
+            ts_val = obj.get("timestamp")
+            if isinstance(ts_val, (int, float)):
+                ts_int = int(ts_val)
+                if oc_first_ts is None:
+                    oc_first_ts = ts_int
+                oc_last_ts = ts_int
+            part = obj.get("part") if isinstance(obj.get("part"), dict) else {}
+            if etype == "text":
+                txt = str(part.get("text") or obj.get("text") or "")
+                if txt.strip():
+                    oc_text_parts.append(txt)
+                    last_assistant_text = txt
+            elif etype == "tool_use":
+                tool_calls += 1
+                state = part.get("state") if isinstance(part.get("state"), dict) else {}
+                if state.get("status") == "error" or state.get("error"):
+                    tool_fails += 1
+            elif etype == "step_finish":
+                oc_turns += 1
+                toks = part.get("tokens") if isinstance(part.get("tokens"), dict) else {}
+                oc_in_tokens += int(toks.get("input") or 0)
+                oc_out_tokens += int(toks.get("output") or 0)
+                cache_obj = toks.get("cache") if isinstance(toks.get("cache"), dict) else {}
+                oc_cache_read += int(cache_obj.get("read") or 0)
+                if part.get("reason") == "error":
+                    oc_is_error = True
+            elif etype == "error":
+                oc_is_error = True
+                err_obj = obj.get("error")
+                if err_obj:
+                    oc_text_parts.append(str(err_obj))
 
     if result_event:
         usage = result_event.get("usage") or {}
@@ -566,6 +618,30 @@ def extract_stream_telemetry(transcript_lines: list[str]) -> dict[str, Any]:
         return {
             "parse_ok": True,
             **result_event,
+            "tool_calls": tool_calls,
+            "tool_fails": tool_fails,
+            "unparsed_tool_inputs": unparsed_tool_inputs,
+            "unparsed_tool_names": unparsed_tool_names,
+            "cache_hit_pct": cache_hit_pct,
+        }
+
+    if oc_seen:
+        denom = oc_cache_read + oc_in_tokens
+        cache_hit_pct = round((oc_cache_read / denom) * 100.0, 1) if denom > 0 else 0.0
+        dur_ms = (oc_last_ts - oc_first_ts) if (oc_first_ts is not None and oc_last_ts is not None) else None
+        final_text = last_assistant_text or ("\n".join(oc_text_parts))
+        return {
+            "parse_ok": True,
+            "harness": "opencode",
+            "is_error": oc_is_error,
+            "num_turns": oc_turns,
+            "duration_ms": dur_ms,
+            "usage": {
+                "input_tokens": oc_in_tokens,
+                "output_tokens": oc_out_tokens,
+                "cache_read_input_tokens": oc_cache_read,
+            },
+            "result": final_text,
             "tool_calls": tool_calls,
             "tool_fails": tool_fails,
             "unparsed_tool_inputs": unparsed_tool_inputs,
@@ -594,10 +670,22 @@ CONTAINER_SANDBOX_OVERRIDE_JSON = json.dumps(
 )
 
 
+def resolve_harness(requested: str | None, env_default: str = "podman") -> str:
+    """Resolve effective worker harness: 'podman' or 'opencode' ('auto' prefers opencode when installed)."""
+    raw = (requested or env_default or "podman").strip().lower()
+    if raw == "auto":
+        return "opencode" if shutil.which("opencode") else "podman"
+    if raw not in ("podman", "opencode"):
+        raise ValueError(f"Invalid harness {raw!r}. Expected 'podman', 'opencode', or 'auto'.")
+    return raw
+
+
 def resolve_test_execution_plan(
     test_cmd: str,
     host_test_cmd: str = "",
     test_on_host: bool = False,
+    *,
+    harness: str = "podman",
 ) -> tuple[str, str]:
     """Resolve effective verification command and execution runner ('container' or 'host')."""
     c_cmd = (test_cmd or "").strip()
@@ -607,11 +695,12 @@ def resolve_test_execution_plan(
             "Cannot specify both --test-cmd and --host-test-cmd. "
             "Use either --host-test-cmd '<cmd>' OR --test-cmd '<cmd>' --test-on-host."
         )
+    default_host = test_on_host or (harness == "opencode")
     if h_cmd:
         return h_cmd, "host"
     if c_cmd:
-        return c_cmd, ("host" if test_on_host else "container")
-    return "", ("host" if test_on_host else "container")
+        return c_cmd, ("host" if default_host else "container")
+    return "", ("host" if default_host else "container")
 
 
 def render_audit_markdown(report: dict[str, Any]) -> str:
@@ -672,7 +761,7 @@ def render_audit_markdown(report: dict[str, Any]) -> str:
 
 - **Timestamp (UTC):** {report['timestamp_utc']}
 - **Overall Status:** **{report['status']}**
-- **Mode:** `{report.get('mode', 'code')}` | **Target Workdir:** `{report['container_workdir']}` | **Sandbox:** `{report.get('sandbox_mode', 'container')}`
+- **Harness:** `{report.get('harness', 'podman')}` | **Mode:** `{report.get('mode', 'code')}` | **Target Workdir:** `{report['container_workdir']}` | **Sandbox:** `{report.get('sandbox_mode', 'container')}`
 - **Model / Profile:** `{report['model']}` (`{report['profile']}`)
 - **Worker Exit Code:** `{report['worker']['exit_code']}` | **Stall Detected:** `{report['worker'].get('stalled', False)}`
 - **Wall-Clock Latency:** `{report['worker']['latency_seconds']:.2f}s`
@@ -720,6 +809,9 @@ def main() -> int:
     src.add_argument("--task-file", type=Path, help="Path to an English work order markdown/text file (or '-' for stdin)")
 
     parser.add_argument("--task-name", default="task", help="Short slug for audit directory naming")
+    parser.add_argument("--harness", choices=("podman", "opencode", "auto"), default=None, help="Worker execution harness: 'opencode' (host OpenCode with skills/MCP/vision), 'podman' (isolated Podman Claude Code), or 'auto' (default: WORKER_HARNESS or 'podman')")
+    parser.add_argument("--opencode-protocol", choices=("openai", "anthropic"), default=None, help="API protocol for --harness opencode: 'openai' (default; best for llama.cpp vision & tools) or 'anthropic'")
+    parser.add_argument("--opencode-agent", default="", help="Optional OpenCode agent name for --harness opencode (e.g. 'qwen-worker')")
     parser.add_argument("--mode", choices=("code", "review"), default="code", help="Task mode: 'code' or strict read-only 'review'")
     parser.add_argument("--read-only", action="store_true", help="Shortcut for --mode review (fails hygiene check if repo changes)")
     parser.add_argument("--workdir", default=".", help="Subdirectory relative to /workspace inside container (default: .)")
@@ -811,6 +903,16 @@ def main() -> int:
         else int(cfg("WORKER_MAX_OUTPUT_TOKENS", "16384"))
     )
     permission_mode = cfg("WORKER_PERMISSION_MODE", "bypassPermissions")
+    try:
+        harness = resolve_harness(args.harness, cfg("WORKER_HARNESS", "podman"))
+    except ValueError as exc:
+        print(f"[dispatch][ERROR] {exc}", file=sys.stderr)
+        return 2
+    opencode_protocol = (args.opencode_protocol or cfg("OPENCODE_PROTOCOL", "openai")).strip().lower()
+    if opencode_protocol not in ("openai", "anthropic"):
+        print(f"[dispatch][ERROR] Invalid OPENCODE_PROTOCOL '{opencode_protocol}'. Expected 'openai' or 'anthropic'.", file=sys.stderr)
+        return 2
+
     sandbox_mode = (args.sandbox_mode or cfg("WORKER_SANDBOX_MODE", "container")).strip().lower()
     if sandbox_mode not in ("container", "bwrap"):
         print(
@@ -824,6 +926,7 @@ def main() -> int:
             args.test_cmd,
             host_test_cmd=args.host_test_cmd,
             test_on_host=args.test_on_host,
+            harness=harness,
         )
     except ValueError as exc:
         print(f"[dispatch][ERROR] {exc}", file=sys.stderr)
@@ -834,7 +937,9 @@ def main() -> int:
     if rel_workdir.is_absolute() or ".." in rel_workdir.parts:
         print("[dispatch][ERROR] --workdir must be a relative path inside /workspace without '..'", file=sys.stderr)
         return 2
+    host_target_workdir = (workspace_dir / rel_workdir).resolve()
     container_workdir = "/workspace" if str(rel_workdir) in (".", "") else f"/workspace/{rel_workdir.as_posix()}"
+    effective_workdir_display = str(host_target_workdir) if harness == "opencode" else container_workdir
 
     if not args.dry_run:
         if not base_url or "replace-with" in base_url:
@@ -844,103 +949,154 @@ def main() -> int:
             print("[dispatch][ERROR] COLAB_API_KEY is not configured in .env.", file=sys.stderr)
             return 1
 
-        # Verify the persistent Podman worker is running. For a named workspace,
-        # start only that workspace's dedicated container; never touch the default one.
-        ps = subprocess.run(["podman", "ps", "--format", "{{.Names}}"], text=True, capture_output=True)
-        if container_name not in ps.stdout.splitlines():
-            if workspace_name:
+        if harness == "opencode":
+            if shutil.which("opencode") is None:
                 print(
-                    f"[dispatch] Starting workspace '{workspace_name}' container "
-                    f"'{container_name}' (mount={workspace_dir}) ..."
-                )
-                env = os.environ.copy()
-                env["WORKSPACE_DIR"] = str(workspace_dir)
-                env["WORKER_CONTAINER_NAME"] = container_name
-                env["ENV_FILE"] = str(args.env_file)
-                start = subprocess.run(
-                    [str(ROOT_DIR / "scripts" / "worker.sh"), "up"],
-                    env=env,
-                    text=True,
-                )
-                if start.returncode != 0:
-                    print(
-                        f"[dispatch][ERROR] Could not start workspace container '{container_name}'.",
-                        file=sys.stderr,
-                    )
-                    return 1
-            else:
-                print(
-                    f"[dispatch][ERROR] Worker container '{container_name}' is not running. "
-                    "Start it with: ./scripts/worker.sh up",
+                    "[dispatch][ERROR] `opencode` CLI not found on PATH. Install OpenCode or pass `--harness podman`.",
                     file=sys.stderr,
                 )
                 return 1
+            bridge_res = local_bridge.ensure_bridge_running(args.env_file)
+            if not bridge_res.get("ok"):
+                print(
+                    f"[dispatch][ERROR] Local loopback bridge could not start: {bridge_res.get('error', 'unknown')}",
+                    file=sys.stderr,
+                )
+                return 1
+        else:
+            # Verify the persistent Podman worker is running. For a named workspace,
+            # start only that workspace's dedicated container; never touch the default one.
+            ps = subprocess.run(["podman", "ps", "--format", "{{.Names}}"], text=True, capture_output=True)
+            if container_name not in ps.stdout.splitlines():
+                if workspace_name:
+                    print(
+                        f"[dispatch] Starting workspace '{workspace_name}' container "
+                        f"'{container_name}' (mount={workspace_dir}) ..."
+                    )
+                    env = os.environ.copy()
+                    env["WORKSPACE_DIR"] = str(workspace_dir)
+                    env["WORKER_CONTAINER_NAME"] = container_name
+                    env["ENV_FILE"] = str(args.env_file)
+                    start = subprocess.run(
+                        [str(ROOT_DIR / "scripts" / "worker.sh"), "up"],
+                        env=env,
+                        text=True,
+                    )
+                    if start.returncode != 0:
+                        print(
+                            f"[dispatch][ERROR] Could not start workspace container '{container_name}'.",
+                            file=sys.stderr,
+                        )
+                        return 1
+                else:
+                    print(
+                        f"[dispatch][ERROR] Worker container '{container_name}' is not running. "
+                        "Start it with: ./scripts/worker.sh up",
+                        file=sys.stderr,
+                    )
+                    return 1
 
     slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", args.task_name).strip("-").lower() or "task"
     run_id = f"{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{slug}_{secrets.token_hex(2)}"
     audit_dir = AUDIT_ROOT / run_id
 
-    claude_cmd = [
-        "claude",
-        "--bare",
-        "-p",
-        "--output-format",
-        "stream-json",
-        "--verbose",
-        "--permission-mode",
-        permission_mode,
-        "--no-session-persistence",
-        "--model",
-        model,
-        "--append-system-prompt",
-        WORKER_SYSTEM_PROMPT,
-    ]
-    if sandbox_mode == "container":
-        claude_cmd.extend(["--settings", CONTAINER_SANDBOX_OVERRIDE_JSON])
-    if args.allowed_tools.strip():
-        claude_cmd.extend(["--allowed-tools", args.allowed_tools.strip()])
-    claude_cmd.append(work_order)
+    worker_proc_env: dict[str, str] | None = None
+    worker_proc_cwd: str | None = None
+    bridge_url_display = local_bridge.bridge_base_url(args.env_file)
 
-    podman_cmd = [
-        "podman",
-        "exec",
-        "-w",
-        container_workdir,
-        "-e",
-        f"QWEN4_RUN_ID={run_id}",
-        "-e",
-        f"ANTHROPIC_BASE_URL={base_url}",
-        "-e",
-        f"ANTHROPIC_AUTH_TOKEN={api_key}",
-        "-e",
-        f"ANTHROPIC_API_KEY={api_key}",
-        "-e",
-        f"ANTHROPIC_MODEL={model}",
-        "-e",
-        f"ANTHROPIC_DEFAULT_OPUS_MODEL={model}",
-        "-e",
-        f"ANTHROPIC_DEFAULT_SONNET_MODEL={model}",
-        "-e",
-        f"ANTHROPIC_DEFAULT_HAIKU_MODEL={model}",
-        "-e",
-        f"CLAUDE_CODE_SUBAGENT_MODEL={model}",
-        "-e",
-        f"CLAUDE_CODE_MAX_OUTPUT_TOKENS={max_output_tokens}",
-        "-e",
-        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
-        "-e",
-        "CLAUDE_CODE_ATTRIBUTION_HEADER=0",
-        container_name,
-        *claude_cmd,
-    ]
+    if harness == "opencode":
+        oc_overlay = opencode_setup.build_opencode_overlay(
+            bridge_url=bridge_url_display,
+            served_model=model,
+            protocol=opencode_protocol,
+            max_output_tokens=max_output_tokens,
+            include_playwright=False,
+            include_agent=False,
+        )
+        oc_prompt = f"{WORKER_SYSTEM_PROMPT}\n\n---\n\n{work_order}"
+        worker_cmd = [
+            "opencode",
+            "--standalone",
+            "run",
+            "--format",
+            "json",
+            "--archived",
+            "--auto",
+            "--title",
+            run_id,
+            "--model",
+            f"qwen4/{model}",
+        ]
+        if args.opencode_agent.strip():
+            worker_cmd.extend(["--agent", args.opencode_agent.strip()])
+        worker_cmd.append(oc_prompt)
+        worker_proc_env = os.environ.copy()
+        worker_proc_env["OPENCODE_CONFIG_CONTENT"] = json.dumps(oc_overlay, separators=(",", ":"))
+        worker_proc_env["QWEN4_RUN_ID"] = run_id
+        worker_proc_cwd = str(host_target_workdir)
+    else:
+        claude_cmd = [
+            "claude",
+            "--bare",
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--permission-mode",
+            permission_mode,
+            "--no-session-persistence",
+            "--model",
+            model,
+            "--append-system-prompt",
+            WORKER_SYSTEM_PROMPT,
+        ]
+        if sandbox_mode == "container":
+            claude_cmd.extend(["--settings", CONTAINER_SANDBOX_OVERRIDE_JSON])
+        if args.allowed_tools.strip():
+            claude_cmd.extend(["--allowed-tools", args.allowed_tools.strip()])
+        claude_cmd.append(work_order)
+
+        worker_cmd = [
+            "podman",
+            "exec",
+            "-w",
+            container_workdir,
+            "-e",
+            f"QWEN4_RUN_ID={run_id}",
+            "-e",
+            f"ANTHROPIC_BASE_URL={base_url}",
+            "-e",
+            f"ANTHROPIC_AUTH_TOKEN={api_key}",
+            "-e",
+            f"ANTHROPIC_API_KEY={api_key}",
+            "-e",
+            f"ANTHROPIC_MODEL={model}",
+            "-e",
+            f"ANTHROPIC_DEFAULT_OPUS_MODEL={model}",
+            "-e",
+            f"ANTHROPIC_DEFAULT_SONNET_MODEL={model}",
+            "-e",
+            f"ANTHROPIC_DEFAULT_HAIKU_MODEL={model}",
+            "-e",
+            f"CLAUDE_CODE_SUBAGENT_MODEL={model}",
+            "-e",
+            f"CLAUDE_CODE_MAX_OUTPUT_TOKENS={max_output_tokens}",
+            "-e",
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
+            "-e",
+            "CLAUDE_CODE_ATTRIBUTION_HEADER=0",
+            container_name,
+            *claude_cmd,
+        ]
 
     if args.dry_run:
         redacted = [
             re.sub(r"(TOKEN|KEY)=.*", r"\1=***REDACTED***", tok)
-            for tok in podman_cmd
+            for tok in worker_cmd
         ]
         print("[dispatch][DRY-RUN] English validation PASSED.")
-        print(f"[dispatch][DRY-RUN] Sandbox  : {sandbox_mode}")
+        print(f"[dispatch][DRY-RUN] Harness  : {harness}" + (f" (protocol={opencode_protocol}, bridge={bridge_url_display})" if harness == "opencode" else ""))
+        print(f"[dispatch][DRY-RUN] Sandbox  : {'host' if harness == 'opencode' else sandbox_mode}")
         if effective_test_cmd:
             print(f"[dispatch][DRY-RUN] Test cmd : ({test_runner}) {effective_test_cmd}")
         print("[dispatch][DRY-RUN] Command:", " ".join(redacted[:-1]), "<WORK_ORDER>")
@@ -952,22 +1108,26 @@ def main() -> int:
     transcript_path = audit_dir / "transcript.jsonl"
     transcript_path.write_text("", encoding="utf-8")
 
-    host_target_workdir = (workspace_dir / rel_workdir).resolve()
     pre_snap = get_git_snapshot(workspace_dir)
     pre_files = snapshot_workdir_files(workspace_dir, host_target_workdir) if str(rel_workdir) not in (".", "") else {}
     tests_before = count_test_declarations(host_target_workdir)
 
     print(f"[dispatch] Run ID     : {run_id}")
-    print(f"[dispatch] Mode       : {task_mode} | Workspace: {workspace_dir}")
-    print(f"[dispatch] Container  : {container_name} (workdir={container_workdir}, sandbox={sandbox_mode})")
+    print(f"[dispatch] Harness    : {harness} | Mode: {task_mode} | Workspace: {workspace_dir}")
+    if harness == "opencode":
+        print(f"[dispatch] Host CWD   : {host_target_workdir} (protocol={opencode_protocol}, bridge={bridge_url_display})")
+    else:
+        print(f"[dispatch] Container  : {container_name} (workdir={container_workdir}, sandbox={sandbox_mode})")
     if workspace_name:
         print(f"[dispatch] Workspace  : {workspace_name} ({workspace_dir})")
-    print(f"[dispatch] Endpoint   : {base_url} (model={model}, profile={profile})")
+    print(f"[dispatch] Endpoint   : {bridge_url_display if harness == 'opencode' else base_url} (model={model}, profile={profile})")
     print(f"[dispatch] Live watch : qwen4-worker watch --run {run_id} --all")
     print(f"[dispatch] Dispatching English work order ({len(work_order)} chars) ...")
 
     def _kill_in_container_run() -> None:
         """Terminate ONLY the in-container claude process tagged with QWEN4_RUN_ID=<run_id>."""
+        if harness != "podman":
+            return
         killer = (
             f"for p in /proc/[0-9]*/environ; do "
             f"  if grep -qz 'QWEN4_RUN_ID={run_id}' \"$p\" 2>/dev/null; then "
@@ -985,7 +1145,15 @@ def main() -> int:
     transcript_lines: list[str] = []
     stderr_chunks: list[str] = []
 
-    proc = subprocess.Popen(podman_cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=1)
+    proc = subprocess.Popen(
+        worker_cmd,
+        cwd=worker_proc_cwd,
+        env=worker_proc_env,
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        bufsize=1,
+    )
     try:
         ACTIVE_RUN_FILE.write_text(
             json.dumps(
@@ -1236,16 +1404,17 @@ def main() -> int:
     report: dict[str, Any] = {
         "run_id": run_id,
         "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "harness": harness,
         "mode": task_mode,
         "status": overall_status,
         "profile": profile,
         "model": model,
-        "container_name": container_name,
-        "container_workdir": container_workdir,
+        "container_name": "" if harness == "opencode" else container_name,
+        "container_workdir": effective_workdir_display,
         "workspace": workspace_name,
         "workspace_dir": str(workspace_dir),
         "shared_container": shared,
-        "sandbox_mode": sandbox_mode,
+        "sandbox_mode": "host" if harness == "opencode" else sandbox_mode,
         "revision_of": args.revision_of or None,
         "changed_files": changed_files,
         "diff_stats": {
