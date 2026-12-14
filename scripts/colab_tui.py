@@ -88,17 +88,10 @@ REASONING_OPTIONS: list[tuple[str, str]] = [
     ("auto  — Model default", "auto"),
 ]
 
-SPEC_MODE_OPTIONS: list[tuple[str, str]] = [
-    ("dflash2 ★ (block-diffusion, 7 tok/pass)", "dflash2"),
-    ("mtp     — built-in MTP head (3 tok/pass)", "mtp"),
-    ("off     — disable speculative decoding", "off"),
-]
-
 MTP_DRAFT_OPTIONS: list[tuple[str, int]] = [
     ("2 tokens", 2),
-    ("3 tokens ★ (MTP optimal)", 3),
+    ("3 tokens ★ (optimal)", 3),
     ("4 tokens", 4),
-    ("7 tokens ★ (DFlash2 block_size=8)", 7),
 ]
 
 BATCH_OPTIONS: list[tuple[str, int]] = [

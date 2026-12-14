@@ -79,8 +79,6 @@ def main() -> int:
     hf_token = os.environ.get("HF_TOKEN", "").strip()
     release_override = os.environ.get("LLAMA_CPP_RELEASE", "").strip()
     mtp_override = os.environ.get("COLAB_ENABLE_MTP", "").strip()
-    spec_mode_override = os.environ.get("COLAB_SPEC_MODE", "").strip().lower()
-    dflash_file_override = os.environ.get("COLAB_DFLASH_FILE", "").strip()
     effort_override = os.environ.get("COLAB_REASONING_EFFORT", "").strip().lower()
     vision_override = os.environ.get("COLAB_VISION", "").strip().lower()
     mmproj_file_override = os.environ.get("COLAB_MMPROJ_FILE", "").strip()
@@ -205,16 +203,6 @@ def main() -> int:
     mtp_enabled = (
         (mtp_override != "0") if mtp_override else bool(spec_cfg.get("enabled", True))
     )
-    spec_mode = spec_mode_override or str(prof.get("spec_mode") or spec_cfg.get("mode", "mtp")).strip().lower()
-    if not mtp_enabled and not spec_mode_override:
-        spec_mode = "off"
-    elif spec_mode == "off":
-        mtp_enabled = False
-    if spec_mode not in ("mtp", "dflash2", "off"):
-        raise ValueError(f"Invalid COLAB_SPEC_MODE='{spec_mode}'. Expected mtp, dflash2, or off.")
-    dflash_file = dflash_file_override or str(
-        prof.get("dflash_file") or spec_cfg.get("dflash2_file", "MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf")
-    )
     n_cpu_moe = int(n_cpu_moe_override) if n_cpu_moe_override else int(prof.get("n_cpu_moe", 0) or 0)
     moe_cache_mib = int(moe_cache_mib_override) if moe_cache_mib_override else int(prof.get("moe_cache_mib", 0) or 0)
     moe_cache_cpu_share = (
@@ -242,7 +230,7 @@ def main() -> int:
         else bool(prof.get("mmproj_offload", vram_gb >= 36.0))
     )
     print(
-        f"[bootstrap] Performance tuning -> spec={spec_mode} reasoning_effort={reasoning_effort} "
+        f"[bootstrap] Performance tuning -> mtp={mtp_enabled} reasoning_effort={reasoning_effort} "
         f"lazy_mode={prof['lazy_mode']} parallel={prof['parallel']} "
         f"moe_cache={moe_cache_mib}MiB (n_cpu_moe={n_cpu_moe}) "
         f"vision={vision_enabled} (mmproj_offload={mmproj_offload})",
@@ -296,8 +284,6 @@ def main() -> int:
         allow_patterns = list(prof["allow_patterns"])
         if vision_enabled and mmproj_file not in allow_patterns:
             allow_patterns.append(mmproj_file)
-        if spec_mode == "dflash2" and dflash_file not in allow_patterns:
-            allow_patterns.append(dflash_file)
         print(f"[bootstrap] Fetching {repo_id} ({allow_patterns}) ...", flush=True)
         snapshot_download(
             repo_id=repo_id,
@@ -308,19 +294,6 @@ def main() -> int:
         primary_path = target_dir / str(prof["primary_file"])
         if not primary_path.exists():
             raise FileNotFoundError(f"Primary GGUF shard missing: {primary_path}")
-
-        dflash_path: Path | None = None
-        if spec_mode == "dflash2":
-            candidate_df = target_dir / dflash_file
-            if not candidate_df.exists():
-                matches = list(target_dir.rglob(Path(dflash_file).name))
-                candidate_df = matches[0] if matches else candidate_df
-            if not candidate_df.exists():
-                raise FileNotFoundError(
-                    f"DFlash2 draft GGUF missing: {candidate_df} (requested COLAB_DFLASH_FILE={dflash_file})"
-                )
-            dflash_path = candidate_df
-            print(f"[bootstrap] DFlash2 block-diffusion drafter ready: {dflash_path.name}", flush=True)
 
         mmproj_path: Path | None = None
         if vision_enabled:
@@ -398,17 +371,7 @@ def main() -> int:
         ])
         if prof.get("kv_unified", True):
             backend_cmd.append("--kv-unified")
-        if spec_mode == "dflash2" and dflash_path is not None:
-            draft_n_max = int(
-                prof.get("spec_draft_n_max", spec_cfg.get("dflash2_draft_n_max", 7))
-            )
-            backend_cmd.extend([
-                "--spec-type", "draft-dflash2",
-                "--spec-draft-model", str(dflash_path),
-                "--spec-draft-ngl", "99",
-                "--spec-draft-n-max", str(draft_n_max),
-            ])
-        elif spec_mode == "mtp" and mtp_enabled:
+        if mtp_enabled:
             spec_type = str(spec_cfg.get("type", "draft-mtp"))
             draft_n_max = int(prof.get("spec_draft_n_max", spec_cfg.get("draft_n_max", 3)))
             backend_cmd.extend(["--spec-type", spec_type, "--spec-draft-n-max", str(draft_n_max)])
@@ -471,8 +434,7 @@ def main() -> int:
             "ACTIVE_PROFILE": profile_name,
             "ACTIVE_ENGINE": engine_label,
             "PROXY_REASONING_EFFORT": reasoning_effort,
-            "PROXY_MTP_ENABLED": "1" if (spec_mode != "off" and not use_vllm) else "0",
-            "PROXY_SPEC_MODE": "off" if use_vllm else spec_mode,
+            "PROXY_MTP_ENABLED": "1" if (mtp_enabled and not use_vllm) else "0",
             "PROXY_VISION_ENABLED": "1" if (vision_enabled and not use_vllm) else "0",
             "PROXY_MMPROJ_OFFLOAD": "1" if (vision_enabled and mmproj_offload and not use_vllm) else "0",
             "PROXY_SLOT_CTX_SIZE": str(slot_ctx),
@@ -583,7 +545,6 @@ def main() -> int:
         "backend_port": backend_port,
         "proxy_port": proxy_port,
         "engine": engine_label,
-        "spec_mode": "off" if use_vllm else spec_mode,
         "vision": vision_enabled and not use_vllm,
         "mmproj_offload": mmproj_offload if (vision_enabled and not use_vllm) else False,
         "gpu": gpu_name,

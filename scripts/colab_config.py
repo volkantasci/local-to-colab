@@ -60,11 +60,8 @@ ALLOWED_GPUS = ("T4", "L4", "A100", "H100", "G4")
 ALLOWED_LAZY_MODES = ("on", "off", "auto")
 ALLOWED_REASONING_EFFORTS = ("low", "high", "xhigh", "off", "auto")
 ALLOWED_KV_TYPES = ("q8_0", "q4_0", "f16")
-ALLOWED_SPEC_MODES = ("mtp", "dflash2", "off")
 DEFAULT_MMPROJ_FILE = "mmproj-F16.gguf"
 MMPROJ_VRAM_GB = 1.2
-DEFAULT_DFLASH_FILE = "MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf"
-DEFAULT_DFLASH_FILE_COMPACT = "MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf"
 
 # Keys managed by `config set` / `config reset` / TUI (never touches secrets or WORKSPACE_DIR)
 OVERRIDE_ENV_KEYS = (
@@ -79,8 +76,6 @@ OVERRIDE_ENV_KEYS = (
     "COLAB_LAZY_MODE",
     "COLAB_CACHE_KV",
     "COLAB_ENABLE_MTP",
-    "COLAB_SPEC_MODE",
-    "COLAB_DFLASH_FILE",
     "COLAB_MTP_DRAFT_MAX",
     "COLAB_N_CPU_MOE",
     "COLAB_MOE_CACHE_MIB",
@@ -119,8 +114,6 @@ class EffectiveColabConfig:
     top_k: int
     presence_penalty: float
     use_vllm: bool
-    spec_mode: str = "mtp"
-    dflash_file: str = DEFAULT_DFLASH_FILE
     n_cpu_moe: int = 0
     moe_cache_mib: int = 0
     moe_cache_cpu_share: float | None = None
@@ -146,8 +139,6 @@ class EffectiveColabConfig:
             "COLAB_LAZY_MODE": self.lazy_mode,
             "COLAB_CACHE_KV": self.cache_kv,
             "COLAB_ENABLE_MTP": "1" if self.enable_mtp else "0",
-            "COLAB_SPEC_MODE": self.spec_mode,
-            "COLAB_DFLASH_FILE": self.dflash_file,
             "COLAB_MTP_DRAFT_MAX": str(self.mtp_draft_max),
             "COLAB_N_CPU_MOE": str(self.n_cpu_moe),
             "COLAB_MOE_CACHE_MIB": str(self.moe_cache_mib),
@@ -365,38 +356,7 @@ def resolve_config(
     lazy_mode = str(pick("lazy_mode", "COLAB_LAZY_MODE", prof["lazy_mode"], tied_to_profile=True)).lower()
     cache_kv = str(pick("cache_kv", "COLAB_CACHE_KV", prof["cache_type_k"], tied_to_profile=True)).lower()
     enable_mtp = _parse_bool(pick("enable_mtp", "COLAB_ENABLE_MTP", spec_cfg.get("enabled", True)))
-    prof_spec_mode = str(prof.get("spec_mode") or spec_cfg.get("mode", "mtp")).strip().lower()
-    spec_mode = str(pick("spec_mode", "COLAB_SPEC_MODE", prof_spec_mode, tied_to_profile=True)).strip().lower()
-    if "spec_mode" in cli:
-        enable_mtp = spec_mode != "off"
-    elif "enable_mtp" in cli and not enable_mtp:
-        spec_mode = "off"
-    elif not enable_mtp and sources.get("spec_mode") == "profile":
-        spec_mode = "off"
-    elif spec_mode == "off":
-        enable_mtp = False
-
-    default_dflash_file = str(
-        prof.get("dflash_file")
-        or (
-            spec_cfg.get("dflash2_file", DEFAULT_DFLASH_FILE)
-            if gpu in ("A100", "H100")
-            else spec_cfg.get("dflash2_file_compact", DEFAULT_DFLASH_FILE_COMPACT)
-        )
-    )
-    dflash_file = str(pick("dflash_file", "COLAB_DFLASH_FILE", default_dflash_file, tied_to_profile=True)).strip() or default_dflash_file
-
-    default_draft_max = (
-        int(spec_cfg.get("dflash2_draft_n_max", 7))
-        if spec_mode == "dflash2"
-        else int(prof.get("spec_draft_n_max", spec_cfg.get("draft_n_max", 3)))
-    )
-    if spec_mode == "mtp" and prof.get("spec_mode") == "dflash2":
-        default_draft_max = int(spec_cfg.get("draft_n_max", 3))
-    mtp_draft_max = int(pick("mtp_draft_max", "COLAB_MTP_DRAFT_MAX", default_draft_max, tied_to_profile=True))
-    if "spec_mode" in cli and "mtp_draft_max" not in cli and sources.get("mtp_draft_max") != "cli":
-        mtp_draft_max = int(spec_cfg.get("dflash2_draft_n_max", 7)) if spec_mode == "dflash2" else int(spec_cfg.get("draft_n_max", 3))
-
+    mtp_draft_max = int(pick("mtp_draft_max", "COLAB_MTP_DRAFT_MAX", prof.get("spec_draft_n_max", spec_cfg.get("draft_n_max", 3))))
     n_cpu_moe = int(pick("n_cpu_moe", "COLAB_N_CPU_MOE", prof.get("n_cpu_moe", 0), tied_to_profile=True))
     moe_cache_mib = int(pick("moe_cache_mib", "COLAB_MOE_CACHE_MIB", prof.get("moe_cache_mib", 0), tied_to_profile=True))
     raw_cpu_share = pick("moe_cache_cpu_share", "COLAB_MOE_CACHE_CPU_SHARE", prof.get("moe_cache_cpu_share", None), tied_to_profile=True)
@@ -442,8 +402,6 @@ def resolve_config(
         top_k=top_k,
         presence_penalty=presence_penalty,
         use_vllm=use_vllm,
-        spec_mode=spec_mode,
-        dflash_file=dflash_file,
         n_cpu_moe=n_cpu_moe,
         moe_cache_mib=moe_cache_mib,
         moe_cache_cpu_share=moe_cache_cpu_share,
@@ -475,10 +433,8 @@ def validate_config(cfg: EffectiveColabConfig) -> None:
         raise ValueError(f"Invalid lazy_mode {cfg.lazy_mode!r}. Choose from: {', '.join(ALLOWED_LAZY_MODES)}")
     if cfg.cache_kv not in ALLOWED_KV_TYPES:
         raise ValueError(f"Invalid cache_kv {cfg.cache_kv!r}. Choose from: {', '.join(ALLOWED_KV_TYPES)}")
-    if cfg.mtp_draft_max < 1 or cfg.mtp_draft_max > 16:
-        raise ValueError(f"mtp_draft_max must be between 1 and 16, got {cfg.mtp_draft_max}")
-    if cfg.spec_mode not in ALLOWED_SPEC_MODES:
-        raise ValueError(f"Invalid spec_mode {cfg.spec_mode!r}. Choose from: {', '.join(ALLOWED_SPEC_MODES)}")
+    if cfg.mtp_draft_max < 1 or cfg.mtp_draft_max > 8:
+        raise ValueError(f"mtp_draft_max must be between 1 and 8, got {cfg.mtp_draft_max}")
     if cfg.n_cpu_moe < 0 or cfg.n_cpu_moe > 64:
         raise ValueError(f"n_cpu_moe must be between 0 and 64, got {cfg.n_cpu_moe}")
     if cfg.moe_cache_mib < 0 or cfg.moe_cache_mib > 65536:
@@ -530,16 +486,9 @@ def estimate_vram_and_speed(cfg: EffectiveColabConfig) -> dict[str, Any]:
         kv_gb = (cfg.ctx_size / 65536.0) * 0.35 * kv_mult + max(0, cfg.parallel - 1) * 0.20
         ub_scale = (cfg.ubatch_size / 512.0) ** 1.5
         compute_buf_gb = 0.25 * ub_scale
-        spec_active = cfg.enable_mtp and cfg.spec_mode != "off"
-        if not spec_active:
-            spec_buf_gb = 0.0
-        elif cfg.spec_mode == "dflash2":
-            dflash_weights_gb = 0.24 if "Q4" in cfg.dflash_file.upper() else 0.42
-            spec_buf_gb = dflash_weights_gb + 0.55 * min(ub_scale, 4.0)
-        else:
-            spec_buf_gb = 0.70 * min(ub_scale, 4.5)
+        mtp_buf_gb = (0.70 * min(ub_scale, 4.5)) if cfg.enable_mtp else 0.0
         mmproj_vram_gb = MMPROJ_VRAM_GB if (cfg.vision and cfg.mmproj_offload) else 0.0
-        est_vram = weights_gb + kv_gb + compute_buf_gb + spec_buf_gb + mmproj_vram_gb
+        est_vram = weights_gb + kv_gb + compute_buf_gb + mtp_buf_gb + mmproj_vram_gb
         if cfg.engram_in_vram:
             est_vram += engram_gb
 
@@ -561,13 +510,10 @@ def estimate_vram_and_speed(cfg: EffectiveColabConfig) -> dict[str, Any]:
         # Smaller quants transfer slightly fewer active bytes per token
         quant_factor = max(0.75, min(1.22, 19.11 / max(10.0, q_w)))
         base_tps *= quant_factor
-        if cfg.enable_mtp and cfg.spec_mode != "off":
-            if cfg.spec_mode == "dflash2":
-                spec_factor = 1.82 if cfg.mtp_draft_max >= 5 else 1.62
-            else:
-                spec_factor = 1.48 if cfg.mtp_draft_max >= 3 else 1.35
-            est_tps_low = int(round(base_tps * (spec_factor - 0.12)))
-            est_tps_high = int(round(base_tps * (spec_factor + 0.18)))
+        if cfg.enable_mtp:
+            mtp_factor = 1.48 if cfg.mtp_draft_max >= 3 else 1.35
+            est_tps_low = int(round(base_tps * (mtp_factor - 0.1)))
+            est_tps_high = int(round(base_tps * (mtp_factor + 0.18)))
         else:
             est_tps_low = int(round(base_tps * 0.9))
             est_tps_high = int(round(base_tps * 1.08))
@@ -629,8 +575,6 @@ def auto_fix_config(cfg: EffectiveColabConfig) -> tuple[EffectiveColabConfig, li
     lazy_mode = cfg.lazy_mode
     cache_kv = cfg.cache_kv
     enable_mtp = cfg.enable_mtp
-    spec_mode = cfg.spec_mode
-    dflash_file = cfg.dflash_file or DEFAULT_DFLASH_FILE
     mtp_draft_max = cfg.mtp_draft_max
     n_cpu_moe = cfg.n_cpu_moe
     moe_cache_mib = cfg.moe_cache_mib
@@ -708,8 +652,6 @@ def auto_fix_config(cfg: EffectiveColabConfig) -> tuple[EffectiveColabConfig, li
             "lazy_mode": lazy_mode,
             "cache_kv": cache_kv,
             "enable_mtp": enable_mtp,
-            "spec_mode": spec_mode,
-            "dflash_file": dflash_file,
             "mtp_draft_max": mtp_draft_max,
             "n_cpu_moe": n_cpu_moe,
             "moe_cache_mib": moe_cache_mib,
@@ -781,14 +723,10 @@ def build_cli_preview(cfg: EffectiveColabConfig) -> str:
         parts.extend(["--batch-size", str(cfg.batch_size)])
     if cfg.ubatch_size != prof.get("ubatch_size", 1024):
         parts.extend(["--ubatch-size", str(cfg.ubatch_size)])
-    if not cfg.enable_mtp or cfg.spec_mode == "off":
+    if not cfg.enable_mtp:
         parts.append("--no-mtp")
-    else:
-        prof_spec_mode = str(prof.get("spec_mode", "mtp"))
-        if cfg.spec_mode != prof_spec_mode:
-            parts.extend(["--spec-mode", cfg.spec_mode])
-        if cfg.mtp_draft_max != int(prof.get("spec_draft_n_max", 3)):
-            parts.extend(["--mtp-draft-max", str(cfg.mtp_draft_max)])
+    elif cfg.mtp_draft_max != int(prof.get("spec_draft_n_max", 3)):
+        parts.extend(["--mtp-draft-max", str(cfg.mtp_draft_max)])
     if cfg.n_cpu_moe > 0:
         parts.extend(["--n-cpu-moe", str(cfg.n_cpu_moe)])
     if cfg.moe_cache_mib > 0:

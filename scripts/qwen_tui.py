@@ -41,7 +41,6 @@ PARALLEL_OPTIONS = colab_tui.PARALLEL_OPTIONS
 LAZY_OPTIONS = colab_tui.LAZY_OPTIONS
 KV_OPTIONS = colab_tui.KV_OPTIONS
 REASONING_OPTIONS = colab_tui.REASONING_OPTIONS
-SPEC_MODE_OPTIONS = colab_tui.SPEC_MODE_OPTIONS
 MTP_DRAFT_OPTIONS = colab_tui.MTP_DRAFT_OPTIONS
 MOE_CACHE_OPTIONS = colab_tui.MOE_CACHE_OPTIONS
 BATCH_OPTIONS = colab_tui.BATCH_OPTIONS
@@ -85,8 +84,6 @@ def _cfg_overrides(cfg: colab_config.EffectiveColabConfig) -> dict[str, Any]:
         "lazy_mode": cfg.lazy_mode,
         "cache_kv": cfg.cache_kv,
         "enable_mtp": cfg.enable_mtp,
-        "spec_mode": cfg.spec_mode,
-        "dflash_file": cfg.dflash_file,
         "mtp_draft_max": cfg.mtp_draft_max,
         "n_cpu_moe": cfg.n_cpu_moe,
         "moe_cache_mib": cfg.moe_cache_mib,
@@ -179,7 +176,7 @@ class EditorScreen(ModalScreen[dict[str, Any] | None]):
     FIELD_MAP: dict[str, list[str]] = {
         "model": ["profile", "gpu", "use_vllm", "vision", "mmproj_offload"],
         "quant": ["quant", "ctx_size"],
-        "performance": ["parallel", "batch_size", "ubatch_size", "lazy_mode", "cache_kv", "spec_mode", "mtp_draft_max", "moe_cache_mib"],
+        "performance": ["parallel", "batch_size", "ubatch_size", "lazy_mode", "cache_kv", "enable_mtp", "mtp_draft_max", "moe_cache_mib"],
         "sampling": ["reasoning_effort", "temp", "presence_penalty"],
         "lifecycle": ["session", "idle_timeout_minutes", "guard_enabled"],
     }
@@ -229,9 +226,10 @@ class EditorScreen(ModalScreen[dict[str, Any] | None]):
                     yield Select(LAZY_OPTIONS, value=_nearest_option(self.cfg.lazy_mode, LAZY_OPTIONS), id="ed-lazy_mode", allow_blank=False)
                     yield self._label("KV cache quantization")
                     yield Select(KV_OPTIONS, value=_nearest_option(self.cfg.cache_kv, KV_OPTIONS), id="ed-cache_kv", allow_blank=False)
-                    yield self._label("Speculative decoding mode")
-                    yield Select(SPEC_MODE_OPTIONS, value=_nearest_option(self.cfg.spec_mode, SPEC_MODE_OPTIONS), id="ed-spec_mode", allow_blank=False)
-                    yield self._label("Draft tokens per step (7 for DFlash2, 3 for MTP)")
+                    with Horizontal(classes="switch-row"):
+                        yield Label("MTP speculative decoding")
+                        yield Switch(value=self.cfg.enable_mtp, id="ed-enable_mtp")
+                    yield self._label("MTP draft tokens")
                     yield Select(MTP_DRAFT_OPTIONS, value=_nearest_option(self.cfg.mtp_draft_max, MTP_DRAFT_OPTIONS), id="ed-mtp_draft_max", allow_blank=False)
                     yield self._label("MoE GPU hot-expert cache (for CPU-offloaded T4/L4)")
                     yield Select(MOE_CACHE_OPTIONS, value=_nearest_option(self.cfg.moe_cache_mib, MOE_CACHE_OPTIONS), id="ed-moe_cache_mib", allow_blank=False)
@@ -453,11 +451,7 @@ class QwenTuiApp(App[str | None]):
             row("Parallel slots", str(cfg.parallel), "parallel")
             row("Batch / uBatch", f"{cfg.batch_size} / {cfg.ubatch_size}", "batch_size")
             row("Lazy mode", cfg.lazy_mode, "lazy_mode")
-            row(
-                "Speculative",
-                f"{cfg.spec_mode.upper()} (draft={cfg.mtp_draft_max})" if (cfg.enable_mtp and cfg.spec_mode != "off") else "OFF",
-                "spec_mode",
-            )
+            row("MTP", f"{'ON' if cfg.enable_mtp else 'OFF'} (draft={cfg.mtp_draft_max})", "enable_mtp")
             row(
                 "MoE expert cache",
                 f"{cfg.moe_cache_mib} MiB (n_cpu_moe={cfg.n_cpu_moe})" if (cfg.moe_cache_mib > 0 or cfg.n_cpu_moe > 0) else "OFF (100% GPU)",

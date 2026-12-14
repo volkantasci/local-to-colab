@@ -29,10 +29,10 @@ qwen4-worker health
 
 # 3. If Colab Qwen 4 is not running yet (ask/inform the user first since GPU uses compute units):
 qwen4-worker up --here
-#    CLI overrides `.env` on the fly (--profile, --gpu, --quant, --ctx-size, --reasoning, --spec-mode dflash2|mtp|off, --dflash2, --vision, --n-cpu-moe, --moe-cache-mib, --save):
-#    qwen4-worker up --here --profile ultra-a100-80gb --dflash2 --vision --save
+#    CLI overrides `.env` on the fly (--profile, --gpu, --quant, --ctx-size, --reasoning, --no-mtp, --vision, --n-cpu-moe, --moe-cache-mib, --save):
+#    qwen4-worker up --here --profile ultra-a100-80gb --vision --save
 #    qwen4-worker up --here --profile free-t4-16gb --quant UD-IQ4_XS --n-cpu-moe 40 --moe-cache-mib 9216
-#    (`--dflash2` loads Unsloth's 395M DFlash2 block-diffusion drafter; `--vision` loads mmproj-F16.gguf with auto CPU offload on L4/T4.)
+#    (`--vision` loads mmproj-F16.gguf for screenshots/UI inspection; L4/T4 auto-uses --no-mmproj-offload for 0 VRAM overhead.)
 #    Transient HTTP 503 GPU capacity errors automatically retry with bounded backoff (--provision-retries 5 --provision-wait 20).
 #    Interactive Terminal UI / config inspection:
 #    qwen4-worker tui             # keyboard-first TUI (j/k, Enter, s/a/u/d/g/?/q; --classic for old UI)
