@@ -30,6 +30,8 @@ qwen4-worker up --here
 #    Transient HTTP 503 GPU capacity errors automatically retry with bounded backoff (--provision-retries 5 --provision-wait 20).
 #    Interactive Terminal UI / config inspection:
 #    qwen4-worker tui             # keyboard-first TUI (j/k, Enter, s/a/u/d/g/?/q; --classic for old UI)
+#    TUI `a` / `config apply`: live reasoning_effort low/high/xhigh is injected per request;
+#    `off` uses thinking removal because the Qwen4 template rejects reasoning_effort=off.
 #    qwen4-worker config show     # inspect effective config + VRAM estimate
 ```
 

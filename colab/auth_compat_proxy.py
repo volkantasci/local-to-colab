@@ -298,6 +298,28 @@ def _strip_cache_control_recursive(obj: Any) -> Any:
     return obj
 
 
+def _apply_live_reasoning_effort(data: dict[str, Any]) -> dict[str, Any]:
+    """Inject the current live reasoning effort as a per-request chat template kwarg.
+
+    llama-server accepts `chat_template_kwargs` per request and it overrides the
+    server-level --chat-template-kwargs default. This is what makes TUI Apply Live
+    change the actual model behaviour without restarting llama-server.
+
+    `off` is intentionally not injected: the Qwen4 chat template can turn
+    `reasoning_effort=off` into an HTTP 500. Existing thinking-block removal below
+    still handles the `off` case.
+    """
+    effort = str(PROXY_REASONING_EFFORT).strip().lower()
+    if effort not in ("low", "high", "xhigh"):
+        return data
+    kwargs = data.get("chat_template_kwargs")
+    if not isinstance(kwargs, dict):
+        kwargs = {}
+    kwargs["reasoning_effort"] = effort
+    data["chat_template_kwargs"] = kwargs
+    return data
+
+
 def _normalize_anthropic_payload(payload: dict[str, Any]) -> dict[str, Any]:
     """Normalize Claude Code Anthropic payloads for reliable Qwen 4 / llama-server / vLLM execution."""
     data = dict(payload)
@@ -332,7 +354,7 @@ def _normalize_anthropic_payload(payload: dict[str, Any]) -> dict[str, Any]:
     if STRIP_CACHE_CONTROL:
         data = _strip_cache_control_recursive(data)
 
-    return data
+    return _apply_live_reasoning_effort(data)
 
 
 def _is_context_overflow_error(status_code: int, body_bytes: bytes) -> bool:
@@ -783,8 +805,10 @@ async def catch_all_proxy(full_path: str, request: Request) -> Response:
     if is_json and raw_body:
         try:
             body_obj = json.loads(raw_body)
-            if isinstance(body_obj, dict) and "model" in body_obj:
-                body_obj["model"] = SERVED_MODEL_NAME
+            if isinstance(body_obj, dict):
+                if "model" in body_obj:
+                    body_obj["model"] = SERVED_MODEL_NAME
+                body_obj = _apply_live_reasoning_effort(body_obj)
                 raw_body = json.dumps(body_obj, ensure_ascii=False).encode("utf-8")
         except json.JSONDecodeError:
             pass

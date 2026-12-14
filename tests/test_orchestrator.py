@@ -2026,3 +2026,33 @@ async def test_qwen_tui_help_and_down_confirmation(tmp_path: Path) -> None:
         await pilot.pause()
 
     assert app.return_value == "stop"
+
+
+def test_auth_proxy_injects_live_reasoning_effort_per_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("fastapi")
+    import auth_compat_proxy
+
+    monkeypatch.setattr(auth_compat_proxy, "PROXY_REASONING_EFFORT", "high")
+    payload = {
+        "model": "claude-sonnet-4",
+        "messages": [{"role": "user", "content": "hi"}],
+        "chat_template_kwargs": {"custom": "keep-me"},
+    }
+    out = auth_compat_proxy._normalize_anthropic_payload(payload)
+    assert out["chat_template_kwargs"]["reasoning_effort"] == "high"
+    assert out["chat_template_kwargs"]["custom"] == "keep-me"
+
+    # Live changes take effect on the next request without a restart.
+    monkeypatch.setattr(auth_compat_proxy, "PROXY_REASONING_EFFORT", "xhigh")
+    assert auth_compat_proxy._normalize_anthropic_payload(payload)["chat_template_kwargs"]["reasoning_effort"] == "xhigh"
+
+    # auto must not force an effort; off must not inject the Qwen4-500-prone value.
+    monkeypatch.setattr(auth_compat_proxy, "PROXY_REASONING_EFFORT", "auto")
+    assert "chat_template_kwargs" not in auth_compat_proxy._normalize_anthropic_payload(
+        {"messages": [{"role": "user", "content": "hi"}]}
+    )
+    monkeypatch.setattr(auth_compat_proxy, "PROXY_REASONING_EFFORT", "off")
+    off_payload = {"messages": [], "thinking": {"type": "enabled"}, "chat_template_kwargs": {"custom": "keep"}}
+    off_out = auth_compat_proxy._normalize_anthropic_payload(off_payload)
+    assert "thinking" not in off_out
+    assert "reasoning_effort" not in off_out["chat_template_kwargs"]
