@@ -218,6 +218,9 @@ qwen4-worker dispatch --harness opencode --task-name "feature" --task "..."
 ```
 
 - **Protocol choice:** `openai` (`/v1/chat/completions`, default) is the first-class llama.cpp path for Qwen 4 tool calling, live `reasoning_effort`, and `mmproj` multimodal vision. Both `/v1/chat/completions` and `/v1/messages` in the Colab proxy support auth, model rewriting, live reasoning, and image-aware context-overflow pruning.
+- **Automatic Colab → OpenRouter 1M fallback (two layers):**
+  - **Layer 1 (OpenCode native account, zero extra key):** When Colab is offline, `qwen4-worker dispatch --harness opencode` automatically routes to `openrouter/qwen/qwen4-35b-a3b#high` (1M context, high reasoning; disable with `--no-fallback` or `OPENROUTER_FALLBACK=0`). `qwen4-worker up` switches `qwen-worker` to Colab; `qwen4-worker down` / Host Guard idle-stop switches it back to OpenRouter (manual sync: `qwen4-worker opencode sync`).
+  - **Layer 2 (Zero-downtime bridge failover):** If `OPENROUTER_API_KEY` is set in `.env`, `http://127.0.0.1:4141/v1` transparently fails over mid-session on Colab 530/502/timeout (`X-Qwen4-Route: openrouter`) and automatically returns to Colab (`X-Qwen4-Route: colab`) as soon as Colab is back up.
 - **Vision (`--vision`):** Opt-in via `qwen4-worker up --vision` (or TUI `Profile & GPU` switch). On L4/T4 GPUs, `mmproj_offload` defaults to CPU (`--no-mmproj-offload`) so VRAM stays safe; on A100 GPUs it offloads to GPU.
 - **Podman's role:** Keep `--harness podman` (default) for untrusted repositories or strict rootless filesystem isolation; use `--harness opencode` (or `WORKER_HARNESS=opencode`) when the worker needs host skills, `.venv`, local DBs, or Playwright MCP.
 

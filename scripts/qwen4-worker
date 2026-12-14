@@ -371,9 +371,9 @@ Commands (run from ANY project directory):
   bridge start|stop|restart|status|serve
                           Manage the fixed local loopback bridge (http://127.0.0.1:4141) that hot-reloads
                           rotating Colab quick-tunnel URLs & API keys from .env automatically
-  opencode init|status|remove
+  opencode init|sync|status|remove
                           Wire OpenCode CLI/TUI natively to the local bridge (--global | --project DIR,
-                          --protocol openai|anthropic|both, --playwright for Playwright MCP)
+                          --protocol openai|anthropic|both, --playwright) & sync Colab/OpenRouter route
   config [show|set|reset|apply] Open keyboard-first TUI (no args) or show/set/reset/live-apply .env config
   tui [--classic]         Open keyboard-first Terminal UI (--classic for the legacy mouse UI)
   guard [--daemon|--stop|--status|--once]
@@ -396,9 +396,9 @@ Commands (run from ANY project directory):
   smoke-test              Run Phase 4 auth, SSE streaming & tool-calling smoke tests
   dispatch [args...]      Dispatch English work order (--harness opencode|podman|auto; isolated auto
                           workspace by default; --workspace NAME|auto, --shared, --opencode-protocol
-                          openai|anthropic, --test-cmd, --test-on-host, --host-test-cmd, --sandbox-mode)
+                          openai|anthropic, --no-fallback, --test-cmd, --test-on-host, --host-test-cmd)
   parallel [args...]      Run multiple English work orders concurrently (--spec, --worktrees,
-                          --harness opencode|podman|auto, --workspace NAME, --test-on-host, --sandbox-mode)
+                          --harness opencode|podman|auto, --no-fallback, --workspace NAME, --test-on-host)
   clean-worktrees [DIR]   Remove temporary .qwen4-worktrees/ created by parallel mode
   merge [BRANCH] [--list] [--no-ff] [--squash] [--delete] [--dry-run] [--repo-dir DIR]
                           Safely merge a qwen4/* worker branch into the current branch.

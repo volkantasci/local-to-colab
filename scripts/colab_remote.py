@@ -49,6 +49,7 @@ GUARD_PID_FILE = LOGS_DIR / "colab_guard.pid"
 sys.path.insert(0, str(SCRIPT_DIR))
 import colab_config  # noqa: E402
 import local_bridge  # noqa: E402
+import opencode_setup  # noqa: E402
 
 
 TRANSIENT_CAPACITY_MARKERS = (
@@ -578,6 +579,10 @@ def cmd_up(args: argparse.Namespace) -> int:
     bridge_res = local_bridge.ensure_bridge_running(env_file)
     if bridge_res.get("ok"):
         print(f"[colab-remote] Fixed local loopback bridge ready: {bridge_res['url']} (OpenAI: {bridge_res['url']}/v1)")
+    try:
+        opencode_setup.sync_qwen_worker_route(env_file, target="colab")
+    except Exception as exc:
+        print(f"[colab-remote][WARN] Could not sync OpenCode qwen-worker route: {exc}", file=sys.stderr)
     append_session_event(
         {
             "event": "up.ready",
@@ -946,15 +951,27 @@ def guard_cycle(
     idle_timeout_minutes: int,
     max_hours: float,
     started_at: float,
+    env_file: Path | None = None,
 ) -> dict[str, Any]:
     """One guard iteration: max-lifetime check, idle stop, then keepalive heartbeat."""
     record: dict[str, Any] = {"session": session, "idle_timeout_minutes": idle_timeout_minutes}
+
+    def _flip_opencode_fallback() -> None:
+        if env_file is None:
+            return
+        try:
+            res = opencode_setup.sync_qwen_worker_route(env_file, target="openrouter", quiet=True)
+            if res.get("changed"):
+                append_guard_log(f"opencode qwen-worker switched to fallback: {res.get('model')}")
+        except Exception:
+            pass
 
     if max_hours > 0 and (time.monotonic() - started_at) >= max_hours * 3600:
         stop = stop_colab_session(colab_bin, auth, session)
         record.update(event="guard.max_hours_stop", action="max_hours_stop", stop=stop)
         append_session_event(record)
         append_guard_log(f"max lifetime reached ({max_hours}h); stop rc={stop['rc']}")
+        _flip_opencode_fallback()
         return record
 
     if idle_timeout_minutes > 0:
@@ -970,6 +987,7 @@ def guard_cycle(
                 append_guard_log(
                     f"idle={idle:.1f}s >= {idle_timeout_minutes}m; stopped GPU (rc={stop['rc']})"
                 )
+                _flip_opencode_fallback()
                 return record
         else:
             record["health_error"] = health.get("reason", "unknown")
@@ -992,6 +1010,7 @@ def guard_cycle(
         append_guard_log(
             f"session is gone; last CLI event: {format_history_event(last)}"
         )
+        _flip_opencode_fallback()
     else:
         record.update(event="guard.heartbeat_failed", action="heartbeat_failed")
         append_session_event(record)
@@ -1160,6 +1179,7 @@ def cmd_guard(args: argparse.Namespace) -> int:
             idle_timeout_minutes=idle_timeout,
             max_hours=max_hours,
             started_at=started_at,
+            env_file=env_file,
         )
         print(json.dumps(record, indent=2))
         return 0 if record.get("action") != "session_gone" else 1
@@ -1212,6 +1232,7 @@ def cmd_guard(args: argparse.Namespace) -> int:
                 idle_timeout_minutes=idle_timeout,
                 max_hours=max_hours,
                 started_at=started_at,
+                env_file=env_file,
             )
             if record.get("action") in ("idle_stop", "max_hours_stop"):
                 break
@@ -1396,6 +1417,10 @@ def cmd_reconnect(args: argparse.Namespace) -> int:
     colab_config.upsert_env_vars(env_file, {"COLAB_API_BASE_URL": new_base_url}, source="reconnect")
     print(f"[colab-remote] Updated {env_file} with new endpoint: {new_base_url}")
     local_bridge.ensure_bridge_running(env_file)
+    try:
+        opencode_setup.sync_qwen_worker_route(env_file, target="colab")
+    except Exception:
+        pass
     print("[colab-remote] Restarting persistent Podman worker & verifying health ...")
     subprocess.run([str(ROOT_DIR / "scripts" / "worker.sh"), "restart"], check=True)
     health_ok, health_output = run_worker_health_with_retry()
@@ -1412,9 +1437,10 @@ def cmd_reconnect(args: argparse.Namespace) -> int:
 
 def cmd_down(args: argparse.Namespace) -> int:
     colab_bin = find_colab_bin()
+    env_file = Path(args.env_file)
     eff = colab_config.resolve_config(
         cli_overrides={"session": args.session} if args.session else None,
-        env_path=Path(args.env_file),
+        env_path=env_file,
     )
     stop_guard_daemon(quiet=True)
     print(f"[colab-remote] Releasing Colab session '{eff.session}' to stop compute billing ...")
@@ -1422,6 +1448,10 @@ def cmd_down(args: argparse.Namespace) -> int:
     if stop["ok"]:
         append_session_event({"event": "down.done", "session": eff.session, "stop_rc": stop["rc"]})
         print(f"[colab-remote] Colab session '{eff.session}' stopped; GPU released.")
+        try:
+            opencode_setup.sync_qwen_worker_route(env_file, target="openrouter")
+        except Exception as exc:
+            print(f"[colab-remote][WARN] Could not switch OpenCode qwen-worker to OpenRouter fallback: {exc}", file=sys.stderr)
         return 0
     if stop["not_found"]:
         append_session_event({"event": "down.absent", "session": eff.session})
@@ -1429,6 +1459,10 @@ def cmd_down(args: argparse.Namespace) -> int:
             f"[colab-remote] No active Colab session '{eff.session}'; nothing to stop "
             "(GPU appears already released)."
         )
+        try:
+            opencode_setup.sync_qwen_worker_route(env_file, target="openrouter")
+        except Exception:
+            pass
         return 0
     append_session_event(
         {"event": "down.failed", "session": eff.session, "stop_rc": stop["rc"], "output": stop["output"][-500:]}

@@ -103,6 +103,7 @@ def build_opencode_overlay(
     include_playwright: bool = False,
     include_agent: bool = True,
     read_only_agent: bool = False,
+    agent_model: str | None = None,
 ) -> dict[str, Any]:
     """Build the minimal OpenCode config overlay to merge into global or project config."""
     if protocol not in ALLOWED_PROTOCOLS:
@@ -143,14 +144,15 @@ def build_opencode_overlay(
     }
 
     if include_agent:
+        eff_agent_model = agent_model or f"qwen4/{served_model}"
         agent_entry: dict[str, Any] = {
             "description": (
                 "Qwen 4 Colab read-only analysis subagent"
                 if read_only_agent
-                else "Qwen 4 Colab implementation subagent (coding, refactoring, tests, visual checks)"
+                else "Qwen 4 implementation subagent (Colab GPU when online; OpenRouter 1M fallback when offline)"
             ),
             "mode": "subagent",
-            "model": f"qwen4/{served_model}",
+            "model": eff_agent_model,
         }
         if read_only_agent:
             agent_entry["permission"] = {
@@ -265,6 +267,101 @@ def _reload_opencode_best_effort() -> bool:
         return False
 
 
+def sync_qwen_worker_route(
+    env_file: Path = DEFAULT_ENV_FILE,
+    *,
+    target: str = "auto",
+    config_path: Path = GLOBAL_OPENCODE_CONFIG,
+    quiet: bool = False,
+    dry_run: bool = False,
+    probe_fn: Any = None,
+) -> dict[str, Any]:
+    """
+    Synchronize `agents.qwen-worker.model` in OpenCode config between Colab and OpenRouter.
+
+      - target='colab'      -> `qwen4/<served_model>` (and syncs active profile context size)
+      - target='openrouter' -> `openrouter/qwen/qwen4-35b-a3b#high` (OpenCode's native OpenRouter account, 1M ctx)
+      - target='auto'       -> probes Colab `/health`; chooses 'colab' if alive, else 'openrouter' (if enabled)
+
+    Never creates an opencode.json if none exists, and never modifies configs without `qwen-worker`.
+    """
+    if target not in ("auto", "colab", "openrouter"):
+        raise ValueError(f"Invalid sync target {target!r}. Expected 'auto', 'colab', or 'openrouter'.")
+    if not config_path.exists():
+        return {"ok": True, "changed": False, "route": "", "reason": f"config absent: {config_path}"}
+
+    try:
+        existing = load_json_config(config_path)
+    except Exception as exc:
+        return {"ok": False, "changed": False, "route": "", "reason": f"invalid JSON: {exc}"}
+
+    agents = existing.get("agents")
+    if not isinstance(agents, dict) or "qwen-worker" not in agents:
+        return {"ok": True, "changed": False, "route": "", "reason": "no qwen-worker agent configured"}
+
+    env = colab_config.load_env_file(env_file)
+    eff, _ = colab_config.resolve_config_safe(env_path=env_file)
+    served_model = (env.get("COLAB_SERVED_MODEL") or "qwen4-35b-a3b").strip()
+    fb = local_bridge.resolve_openrouter_fallback_spec(env)
+    probe = probe_fn if probe_fn is not None else local_bridge.check_colab_alive
+
+    reason = target
+    if target == "auto":
+        alive, probe_reason = probe(env_file)
+        if alive:
+            chosen_route = "colab"
+            reason = "colab_healthy"
+        elif fb["enabled"]:
+            chosen_route = "openrouter"
+            reason = f"colab_offline:{probe_reason}"
+        else:
+            chosen_route = "colab"
+            reason = f"colab_offline_fallback_disabled:{probe_reason}"
+    elif target == "openrouter":
+        if not fb["enabled"]:
+            if not quiet:
+                print("[opencode] OpenRouter fallback is disabled (OPENROUTER_FALLBACK=0); leaving qwen-worker unchanged.")
+            return {"ok": True, "changed": False, "route": "colab", "reason": "fallback_disabled"}
+        chosen_route = "openrouter"
+    else:
+        chosen_route = "colab"
+
+    new_model = f"qwen4/{served_model}" if chosen_route == "colab" else str(fb["opencode_model"])
+    updated = copy.deepcopy(existing)
+    old_model = updated["agents"]["qwen-worker"].get("model")
+    changed = old_model != new_model
+    updated["agents"]["qwen-worker"]["model"] = new_model
+
+    # Keep Colab provider context limit synced with active profile (e.g. 131K vs 262K)
+    providers = updated.get("providers")
+    if isinstance(providers, dict):
+        for pkey in ("qwen4", "qwen4-anthropic"):
+            pobj = providers.get(pkey)
+            if isinstance(pobj, dict):
+                mobj = (pobj.get("models") or {}).get(served_model)
+                if isinstance(mobj, dict):
+                    lim = mobj.get("limit")
+                    if isinstance(lim, dict) and lim.get("context") != int(eff.ctx_size):
+                        lim["context"] = int(eff.ctx_size)
+                        changed = True
+
+    if dry_run:
+        if not quiet:
+            print(f"[opencode][DRY-RUN] {config_path}: qwen-worker model {old_model!r} -> {new_model!r} (route={chosen_route}, reason={reason})")
+        return {"ok": True, "changed": changed, "route": chosen_route, "model": new_model, "old_model": old_model, "reason": reason}
+
+    if changed:
+        config_path.write_text(json.dumps(updated, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        reloaded = _reload_opencode_best_effort()
+        if not quiet:
+            reload_note = " (reloaded OpenCode)" if reloaded else ""
+            print(f"[opencode] Synced qwen-worker -> {new_model} (route={chosen_route}, reason={reason}){reload_note}")
+    elif not quiet:
+        print(f"[opencode] qwen-worker already routed to {new_model} (route={chosen_route}).")
+
+    return {"ok": True, "changed": changed, "route": chosen_route, "model": new_model, "old_model": old_model, "reason": reason}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Configure OpenCode CLI/TUI as a host harness for Colab Qwen 4")
     parser.add_argument("--env-file", type=Path, default=DEFAULT_ENV_FILE, help="Path to orchestrator .env")
@@ -278,10 +375,19 @@ def main() -> int:
     p_init.add_argument("--protocol", choices=ALLOWED_PROTOCOLS, default="openai", help="API protocol: openai (default, best for llama.cpp vision & tools), anthropic, or both")
     p_init.add_argument("--playwright", action="store_true", help="Also configure @playwright/mcp@latest (codemode=false) for visual UI inspection")
     p_init.add_argument("--read-only-agent", action="store_true", help="Configure qwen-worker subagent with read-only permissions")
+    p_init.add_argument("--target", choices=("auto", "colab", "openrouter"), default="auto", help="Initial qwen-worker route: auto (Colab if alive else OpenRouter 1M fallback), colab, or openrouter")
     p_init.add_argument("--no-bridge-start", action="store_true", help="Skip auto-starting the local loopback bridge")
     p_init.add_argument("--dry-run", action="store_true", help="Print merged config JSON without writing to disk")
 
-    p_status = sub.add_parser("status", help="Inspect OpenCode harness & local bridge wiring")
+    p_sync = sub.add_parser("sync", help="Sync qwen-worker subagent route between Colab GPU and OpenRouter 1M fallback")
+    s_scope = p_sync.add_mutually_exclusive_group()
+    s_scope.add_argument("--global", dest="global_scope", action="store_true", help="Sync ~/.config/opencode/opencode.json (default)")
+    s_scope.add_argument("--project", default=None, help="Sync <DIR>/opencode.json")
+    s_scope.add_argument("--config-path", default=None, help="Explicit opencode.json file path")
+    p_sync.add_argument("--target", choices=("auto", "colab", "openrouter"), default="auto", help="Target route (default: auto probes live Colab /health)")
+    p_sync.add_argument("--dry-run", action="store_true", help="Print planned route switch without writing")
+
+    p_status = sub.add_parser("status", help="Inspect OpenCode harness, local bridge, and Colab/OpenRouter failover wiring")
     p_status.add_argument("--project", default=".", help="Project directory to inspect (default: .)")
 
     p_remove = sub.add_parser("remove", help="Remove qwen4 provider and qwen-worker agent from opencode.json")
@@ -301,6 +407,14 @@ def main() -> int:
     if args.action == "init":
         target_path = _resolve_target_path(args)
         existing = load_json_config(target_path)
+        fb = local_bridge.resolve_openrouter_fallback_spec(env)
+        if args.target == "openrouter" and fb["enabled"]:
+            initial_agent_model = str(fb["opencode_model"])
+        elif args.target == "auto" and fb["enabled"]:
+            alive, _ = local_bridge.check_colab_alive(env_file, timeout=2.5)
+            initial_agent_model = f"qwen4/{served_model}" if alive else str(fb["opencode_model"])
+        else:
+            initial_agent_model = f"qwen4/{served_model}"
         overlay = build_opencode_overlay(
             bridge_url=b_url,
             served_model=served_model,
@@ -309,6 +423,7 @@ def main() -> int:
             max_output_tokens=max_out,
             include_playwright=args.playwright,
             read_only_agent=args.read_only_agent,
+            agent_model=initial_agent_model,
         )
         merged = merge_opencode_config(existing, overlay)
         if args.dry_run:
@@ -318,7 +433,10 @@ def main() -> int:
 
         target_path.parent.mkdir(parents=True, exist_ok=True)
         target_path.write_text(json.dumps(merged, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        print(f"[opencode] Updated {target_path} (protocol={args.protocol}, bridge={b_url}, model=qwen4/{served_model})")
+        print(
+            f"[opencode] Updated {target_path} (protocol={args.protocol}, bridge={b_url}, "
+            f"qwen-worker={initial_agent_model})"
+        )
         if args.playwright:
             print("[opencode] Added Playwright MCP (@playwright/mcp@latest, codemode=false).")
 
@@ -329,9 +447,21 @@ def main() -> int:
             print("[opencode] Reloaded OpenCode background server configuration.")
 
         print("\nNext steps:")
-        print(f"  opencode run --model qwen4/{served_model} \"...\"")
+        print(f"  opencode run --model {initial_agent_model} \"...\"")
         print("  qwen4-worker dispatch --harness opencode --task-name \"my-task\" --task \"...\"")
         return 0
+
+    if args.action == "sync":
+        if not args.project and not args.config_path:
+            args.global_scope = True
+        target_path = _resolve_target_path(args)
+        res = sync_qwen_worker_route(
+            env_file,
+            target=args.target,
+            config_path=target_path,
+            dry_run=args.dry_run,
+        )
+        return 0 if res.get("ok") else 1
 
     if args.action == "status":
         oc_bin = shutil.which("opencode")
@@ -340,11 +470,22 @@ def main() -> int:
             proc = subprocess.run([oc_bin, "--version"], text=True, capture_output=True)
             oc_ver = (proc.stdout or proc.stderr).strip() or oc_bin
         print(f"OpenCode CLI : {oc_ver}")
+        colab_ok, colab_reason = local_bridge.check_colab_alive(env_file, timeout=2.5)
+        fb = local_bridge.resolve_openrouter_fallback_spec(env)
+        print(f"Colab /health: {'ONLINE' if colab_ok else f'OFFLINE ({colab_reason})'}")
+        print(
+            f"Fallback     : {'ENABLED' if fb['enabled'] else 'DISABLED'} -> {fb['opencode_model']} "
+            f"(bridge key={'configured' if fb['key_configured'] else 'not set; Layer 1 uses OpenCode account'})"
+        )
         b_st = local_bridge.fetch_bridge_status(b_url)
         b_pid = local_bridge.read_bridge_pid()
         print(
             f"Local Bridge : {'RUNNING' if b_st else 'STOPPED'} at {b_url}"
-            + (f" (pid={b_pid or 'external'}, upstream={b_st.get('upstream_base_url') or 'unconfigured'})" if b_st else "")
+            + (
+                f" (pid={b_pid or 'external'}, route={b_st.get('active_route')}, upstream={b_st.get('upstream_base_url') or 'unconfigured'})"
+                if b_st
+                else ""
+            )
         )
         proj_cfg = Path(args.project).expanduser().resolve() / "opencode.json"
         for label, path in (("Global config", GLOBAL_OPENCODE_CONFIG), ("Project config", proj_cfg)):
@@ -357,11 +498,12 @@ def main() -> int:
                 print(f"{label:<14}: (invalid JSON: {exc}) {path}")
                 continue
             provs = [k for k in (data.get("providers") or {}).keys() if k.startswith("qwen4")]
-            has_agent = "qwen-worker" in (data.get("agents") or {})
+            qw_agent = (data.get("agents") or {}).get("qwen-worker")
+            qw_model = qw_agent.get("model") if isinstance(qw_agent, dict) else None
             has_pw = "playwright" in ((data.get("mcp") or {}).get("servers") or {})
             print(
                 f"{label:<14}: {path} | providers={provs or 'none'} | "
-                f"qwen-worker={has_agent} | playwright_mcp={has_pw}"
+                f"qwen-worker={qw_model or False} | playwright_mcp={has_pw}"
             )
         return 0
 

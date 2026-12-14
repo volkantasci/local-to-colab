@@ -86,6 +86,7 @@ def run_single_task(
     sandbox_mode: str | None = None,
     workspace: str = "",
     harness: str | None = None,
+    no_fallback: bool = False,
 ) -> dict[str, Any]:
     task_name = str(item.get("task_name") or "worker-task")
     cmd = [
@@ -101,6 +102,8 @@ def run_single_task(
     eff_harness = item.get("harness") or harness
     if eff_harness:
         cmd.extend(["--harness", str(eff_harness)])
+    if no_fallback or bool(item.get("no_fallback")):
+        cmd.append("--no-fallback")
     if workspace:
         cmd.extend(["--workspace", workspace])
     if item.get("host_test_cmd"):
@@ -160,6 +163,7 @@ def main() -> int:
     parser.add_argument("--workspace", default="", help="Named workspace (own container/mount) for tasks without a per-task workspace")
     parser.add_argument("--test-on-host", action="store_true", help="Run task test_cmd commands on the host (uses project host .venv instead of container)")
     parser.add_argument("--harness", choices=("podman", "opencode", "auto"), default=None, help="Override worker harness for all tasks in the batch ('opencode', 'podman', or 'auto')")
+    parser.add_argument("--no-fallback", action="store_true", help="Disable automatic OpenRouter fallback when Colab is offline")
     parser.add_argument("--sandbox-mode", choices=("container", "bwrap"), default=None, help="Override Claude sandbox mode for all tasks in the batch")
     parser.add_argument("--env-file", type=Path, default=ROOT_DIR / ".env")
     parser.add_argument("--dry-run", action="store_true", help="Validate all tasks in English and print execution plan without running")
@@ -270,6 +274,7 @@ def main() -> int:
                 args.sandbox_mode,
                 eff_ws,
                 args.harness,
+                args.no_fallback,
             )
             for item, eff_wd, eff_ws in work_items
         ]

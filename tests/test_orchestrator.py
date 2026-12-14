@@ -2767,3 +2767,212 @@ def test_dflash2_spec_mode_moe_cache_and_ultra_ubatch() -> None:
     assert "--n-cpu-moe" in cmd_moe and "24" in cmd_moe
     assert "--moe-cache-mib" in cmd_moe and "10240" in cmd_moe
     assert "--moe-cache-cpu-share" in cmd_moe and "0.2" in cmd_moe
+
+
+def test_local_bridge_openrouter_failover_and_auto_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    import httpx
+    from fastapi.testclient import TestClient
+
+    import local_bridge
+
+    or_key = "sk-or-v1-test_secret_fallback_key_1234567890"
+    colab_key = "qwen4_colab_secret_key_abcdef123456"
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        f"COLAB_API_BASE_URL=https://colab-dead.trycloudflare.com\n"
+        f"COLAB_API_KEY={colab_key}\n"
+        f"COLAB_SERVED_MODEL=qwen4-35b-a3b\n"
+        f"OPENROUTER_FALLBACK=1\n"
+        f"OPENROUTER_API_KEY={or_key}\n"
+        f"OPENROUTER_FALLBACK_MODEL=qwen/qwen4-35b-a3b\n"
+        f"OPENROUTER_FALLBACK_REASONING=high\n"
+        f"LOCAL_BRIDGE_COLAB_PROBE_TTL=60\n",
+        encoding="utf-8",
+    )
+
+    calls: list[dict] = []
+
+    def _mock_transport(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8")) if request.content else None
+        calls.append({"url": str(request.url), "auth": request.headers.get("authorization", ""), "body": body})
+        if "colab-dead.trycloudflare.com" in str(request.url):
+            # Simulate Cloudflare quick-tunnel down (HTTP 530)
+            return httpx.Response(530, text="Origin unreachable")
+        if "openrouter.ai" in str(request.url):
+            return httpx.Response(
+                200,
+                json={"id": "or-1", "model": body["model"], "choices": [{"message": {"content": "from openrouter"}}]},
+            )
+        if "colab-alive.trycloudflare.com" in str(request.url):
+            return httpx.Response(
+                200,
+                json={"id": "cb-1", "model": body["model"], "choices": [{"message": {"content": "from colab"}}]},
+            )
+        return httpx.Response(404)
+
+    app = local_bridge.create_bridge_app(
+        env_file,
+        bridge_url="http://127.0.0.1:4141",
+        transport=httpx.MockTransport(_mock_transport),
+    )
+
+    with TestClient(app) as tc:
+        # 1. Colab returns 530 -> seamlessly fails over to OpenRouter with model rewrite + high reasoning
+        r1 = tc.post(
+            "/v1/chat/completions",
+            json={
+                "model": "qwen4-35b-a3b",
+                "chat_template_kwargs": {"reasoning_effort": "low"},
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+        )
+        assert r1.status_code == 200
+        assert r1.headers.get("x-qwen4-route") == "openrouter"
+        assert "colab_http_530" in (r1.headers.get("x-qwen4-fallback-reason") or "")
+        or_call = calls[-1]
+        assert or_call["url"] == "https://openrouter.ai/api/v1/chat/completions"
+        assert or_call["auth"] == f"Bearer {or_key}"
+        assert or_call["body"]["model"] == "qwen/qwen4-35b-a3b"
+        assert or_call["body"]["reasoning"] == {"effort": "high"}
+        assert "chat_template_kwargs" not in or_call["body"]
+
+        # 2. /bridge/status shows active_route=openrouter and NEVER leaks either API key
+        st = tc.get("/bridge/status")
+        assert st.status_code == 200
+        assert st.json()["active_route"] == "openrouter"
+        assert st.json()["openrouter_key_configured"] is True
+        assert or_key not in st.text
+        assert colab_key not in st.text
+
+        # 3. /health NEVER fails over to OpenRouter (returns Colab's 530 directly)
+        rh = tc.get("/health")
+        assert rh.status_code == 530
+
+        # 4. Updating .env with a new live Colab tunnel immediately clears cooldown & returns to Colab
+        env_file.write_text(
+            f"COLAB_API_BASE_URL=https://colab-alive.trycloudflare.com\n"
+            f"COLAB_API_KEY={colab_key}\n"
+            f"COLAB_SERVED_MODEL=qwen4-35b-a3b\n"
+            f"OPENROUTER_FALLBACK=1\n"
+            f"OPENROUTER_API_KEY={or_key}\n",
+            encoding="utf-8",
+        )
+        r2 = tc.post(
+            "/v1/chat/completions",
+            json={"model": "qwen4-35b-a3b", "messages": [{"role": "user", "content": "back?"}]},
+        )
+        assert r2.status_code == 200
+        assert r2.headers.get("x-qwen4-route") == "colab"
+        assert "colab-alive.trycloudflare.com" in calls[-1]["url"]
+
+
+def test_opencode_sync_and_dispatch_openrouter_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    import types
+
+    import dispatch
+    import opencode_setup
+    import parallel_dispatch
+
+    monkeypatch.setattr(opencode_setup, "_reload_opencode_best_effort", lambda: False)
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "COLAB_PROFILE=ultra-a100-80gb\n"
+        "COLAB_SERVED_MODEL=qwen4-35b-a3b\n"
+        "OPENROUTER_FALLBACK=1\n"
+        "OPENROUTER_FALLBACK_MODEL=qwen/qwen4-35b-a3b\n"
+        "OPENROUTER_FALLBACK_REASONING=high\n",
+        encoding="utf-8",
+    )
+
+    cfg_path = tmp_path / "opencode.json"
+    cfg_path.write_text(
+        json.dumps(
+            opencode_setup.merge_opencode_config(
+                {"mcp": {"servers": {"rea": {"type": "local", "command": ["rea", "mcp"]}}}},
+                opencode_setup.build_opencode_overlay(
+                    bridge_url="http://127.0.0.1:4141",
+                    served_model="qwen4-35b-a3b",
+                    ctx_size=131072,
+                ),
+            ),
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Colab offline -> opencode sync flips qwen-worker to OpenRouter 1M #high
+    res_off = opencode_setup.sync_qwen_worker_route(
+        env_file,
+        target="auto",
+        config_path=cfg_path,
+        quiet=True,
+        probe_fn=lambda _p: (False, "http_530"),
+    )
+    assert res_off["ok"] is True
+    assert res_off["route"] == "openrouter"
+    assert res_off["model"] == "openrouter/qwen/qwen4-35b-a3b#high"
+    saved = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert saved["agents"]["qwen-worker"]["model"] == "openrouter/qwen/qwen4-35b-a3b#high"
+    assert "rea" in saved["mcp"]["servers"]
+
+    # 2. Colab online -> opencode sync flips qwen-worker back to Colab & updates ctx to 262144
+    res_on = opencode_setup.sync_qwen_worker_route(
+        env_file,
+        target="auto",
+        config_path=cfg_path,
+        quiet=True,
+        probe_fn=lambda _p: (True, "ok"),
+    )
+    assert res_on["ok"] is True
+    assert res_on["route"] == "colab"
+    assert res_on["model"] == "qwen4/qwen4-35b-a3b"
+    saved2 = json.loads(cfg_path.read_text(encoding="utf-8"))
+    assert saved2["agents"]["qwen-worker"]["model"] == "qwen4/qwen4-35b-a3b"
+    assert saved2["providers"]["qwen4"]["models"]["qwen4-35b-a3b"]["limit"]["context"] == 262144
+
+    # 3. dispatch.resolve_opencode_route chooses Colab vs OpenRouter and respects --no-fallback
+    r_colab = dispatch.resolve_opencode_route(
+        env_file, model="qwen4-35b-a3b", probe_fn=lambda _p: (True, "ok")
+    )
+    assert r_colab["route"] == "colab"
+    assert r_colab["opencode_model"] == "qwen4/qwen4-35b-a3b"
+    assert r_colab["needs_bridge"] is True
+
+    r_or = dispatch.resolve_opencode_route(
+        env_file, model="qwen4-35b-a3b", probe_fn=lambda _p: (False, "http_530")
+    )
+    assert r_or["route"] == "openrouter"
+    assert r_or["opencode_model"] == "openrouter/qwen/qwen4-35b-a3b#high"
+    assert r_or["needs_bridge"] is False
+
+    with pytest.raises(RuntimeError, match="fallback is disabled"):
+        dispatch.resolve_opencode_route(
+            env_file, model="qwen4-35b-a3b", no_fallback=True, probe_fn=lambda _p: (False, "http_530")
+        )
+
+    # 4. parallel_dispatch forwards --no-fallback
+    captured: dict[str, object] = {}
+
+    def _fake_run(cmd, **_kw):
+        captured["cmd"] = cmd
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(parallel_dispatch.subprocess, "run", _fake_run)
+    parallel_dispatch.run_single_task(
+        "python",
+        env_file,
+        {"task_name": "fb-par", "task": "Implement feature."},
+        ".",
+        True,
+        harness="opencode",
+        no_fallback=True,
+    )
+    assert "--no-fallback" in captured["cmd"]

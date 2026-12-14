@@ -680,6 +680,43 @@ def resolve_harness(requested: str | None, env_default: str = "podman") -> str:
     return raw
 
 
+def resolve_opencode_route(
+    env_file: Path,
+    *,
+    model: str,
+    file_env: dict[str, str] | None = None,
+    no_fallback: bool = False,
+    probe_fn: Any = None,
+) -> dict[str, Any]:
+    """Choose Colab (primary) or OpenRouter 1M fallback (when Colab is offline) for --harness opencode."""
+    env = file_env if file_env is not None else load_env_file(env_file)
+    fb = local_bridge.resolve_openrouter_fallback_spec(env)
+    fallback_allowed = bool(fb["enabled"]) and not no_fallback
+    probe = probe_fn if probe_fn is not None else local_bridge.check_colab_alive
+
+    colab_ok, reason = probe(env_file)
+    if colab_ok:
+        return {
+            "route": "colab",
+            "opencode_model": f"qwen4/{model}",
+            "display_model": model,
+            "reason": "colab_healthy",
+            "needs_bridge": True,
+        }
+    if fallback_allowed:
+        return {
+            "route": "openrouter",
+            "opencode_model": str(fb["opencode_model"]),
+            "display_model": str(fb["opencode_model"]),
+            "reason": reason,
+            "needs_bridge": False,
+        }
+    raise RuntimeError(
+        f"Colab endpoint is offline/unreachable ({reason}) and OpenRouter fallback is disabled. "
+        "Start Colab with `qwen4-worker up` or enable OPENROUTER_FALLBACK=1."
+    )
+
+
 def resolve_test_execution_plan(
     test_cmd: str,
     host_test_cmd: str = "",
@@ -761,7 +798,7 @@ def render_audit_markdown(report: dict[str, Any]) -> str:
 
 - **Timestamp (UTC):** {report['timestamp_utc']}
 - **Overall Status:** **{report['status']}**
-- **Harness:** `{report.get('harness', 'podman')}` | **Mode:** `{report.get('mode', 'code')}` | **Target Workdir:** `{report['container_workdir']}` | **Sandbox:** `{report.get('sandbox_mode', 'container')}`
+- **Harness:** `{report.get('harness', 'podman')}` | **Backend Route:** `{report.get('backend_route', 'colab')}`{f" (fallback: `{report.get('fallback_reason')}`)" if report.get('fallback_reason') else ""} | **Mode:** `{report.get('mode', 'code')}` | **Target Workdir:** `{report['container_workdir']}` | **Sandbox:** `{report.get('sandbox_mode', 'container')}`
 - **Model / Profile:** `{report['model']}` (`{report['profile']}`)
 - **Worker Exit Code:** `{report['worker']['exit_code']}` | **Stall Detected:** `{report['worker'].get('stalled', False)}`
 - **Wall-Clock Latency:** `{report['worker']['latency_seconds']:.2f}s`
@@ -812,6 +849,7 @@ def main() -> int:
     parser.add_argument("--harness", choices=("podman", "opencode", "auto"), default=None, help="Worker execution harness: 'opencode' (host OpenCode with skills/MCP/vision), 'podman' (isolated Podman Claude Code), or 'auto' (default: WORKER_HARNESS or 'podman')")
     parser.add_argument("--opencode-protocol", choices=("openai", "anthropic"), default=None, help="API protocol for --harness opencode: 'openai' (default; best for llama.cpp vision & tools) or 'anthropic'")
     parser.add_argument("--opencode-agent", default="", help="Optional OpenCode agent name for --harness opencode (e.g. 'qwen-worker')")
+    parser.add_argument("--no-fallback", action="store_true", help="Disable automatic OpenRouter 1M fallback when Colab is offline (applies to --harness opencode)")
     parser.add_argument("--mode", choices=("code", "review"), default="code", help="Task mode: 'code' or strict read-only 'review'")
     parser.add_argument("--read-only", action="store_true", help="Shortcut for --mode review (fails hygiene check if repo changes)")
     parser.add_argument("--workdir", default=".", help="Subdirectory relative to /workspace inside container (default: .)")
@@ -940,15 +978,13 @@ def main() -> int:
     host_target_workdir = (workspace_dir / rel_workdir).resolve()
     container_workdir = "/workspace" if str(rel_workdir) in (".", "") else f"/workspace/{rel_workdir.as_posix()}"
     effective_workdir_display = str(host_target_workdir) if harness == "opencode" else container_workdir
+    fb_spec = local_bridge.resolve_openrouter_fallback_spec(file_env)
+    backend_route = "colab"
+    fallback_reason = ""
+    opencode_model_arg = f"qwen4/{model}"
+    opencode_needs_bridge = True
 
     if not args.dry_run:
-        if not base_url or "replace-with" in base_url:
-            print("[dispatch][ERROR] COLAB_API_BASE_URL is not configured in .env.", file=sys.stderr)
-            return 1
-        if not api_key or "replace-with" in api_key:
-            print("[dispatch][ERROR] COLAB_API_KEY is not configured in .env.", file=sys.stderr)
-            return 1
-
         if harness == "opencode":
             if shutil.which("opencode") is None:
                 print(
@@ -956,14 +992,43 @@ def main() -> int:
                     file=sys.stderr,
                 )
                 return 1
-            bridge_res = local_bridge.ensure_bridge_running(args.env_file)
-            if not bridge_res.get("ok"):
-                print(
-                    f"[dispatch][ERROR] Local loopback bridge could not start: {bridge_res.get('error', 'unknown')}",
-                    file=sys.stderr,
+            try:
+                route_info = resolve_opencode_route(
+                    args.env_file,
+                    model=model,
+                    file_env=file_env,
+                    no_fallback=args.no_fallback,
                 )
+            except RuntimeError as exc:
+                print(f"[dispatch][ERROR] {exc}", file=sys.stderr)
                 return 1
+            backend_route = str(route_info["route"])
+            opencode_model_arg = str(route_info["opencode_model"])
+            opencode_needs_bridge = bool(route_info["needs_bridge"])
+            if backend_route == "openrouter":
+                fallback_reason = str(route_info["reason"])
+                model = str(route_info["display_model"])
+                print(
+                    f"[dispatch][FALLBACK -> OpenRouter] Colab unavailable ({fallback_reason}); "
+                    f"routing OpenCode directly to {opencode_model_arg} (1M context, OpenCode OpenRouter account).",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            else:
+                bridge_res = local_bridge.ensure_bridge_running(args.env_file)
+                if not bridge_res.get("ok"):
+                    print(
+                        f"[dispatch][ERROR] Local loopback bridge could not start: {bridge_res.get('error', 'unknown')}",
+                        file=sys.stderr,
+                    )
+                    return 1
         else:
+            if not base_url or "replace-with" in base_url:
+                print("[dispatch][ERROR] COLAB_API_BASE_URL is not configured in .env.", file=sys.stderr)
+                return 1
+            if not api_key or "replace-with" in api_key:
+                print("[dispatch][ERROR] COLAB_API_KEY is not configured in .env.", file=sys.stderr)
+                return 1
             # Verify the persistent Podman worker is running. For a named workspace,
             # start only that workspace's dedicated container; never touch the default one.
             ps = subprocess.run(["podman", "ps", "--format", "{{.Names}}"], text=True, capture_output=True)
@@ -1005,14 +1070,6 @@ def main() -> int:
     bridge_url_display = local_bridge.bridge_base_url(args.env_file)
 
     if harness == "opencode":
-        oc_overlay = opencode_setup.build_opencode_overlay(
-            bridge_url=bridge_url_display,
-            served_model=model,
-            protocol=opencode_protocol,
-            max_output_tokens=max_output_tokens,
-            include_playwright=False,
-            include_agent=False,
-        )
         oc_prompt = f"{WORKER_SYSTEM_PROMPT}\n\n---\n\n{work_order}"
         worker_cmd = [
             "opencode",
@@ -1025,13 +1082,22 @@ def main() -> int:
             "--title",
             run_id,
             "--model",
-            f"qwen4/{model}",
+            opencode_model_arg,
         ]
         if args.opencode_agent.strip():
             worker_cmd.extend(["--agent", args.opencode_agent.strip()])
         worker_cmd.append(oc_prompt)
         worker_proc_env = os.environ.copy()
-        worker_proc_env["OPENCODE_CONFIG_CONTENT"] = json.dumps(oc_overlay, separators=(",", ":"))
+        if opencode_needs_bridge:
+            oc_overlay = opencode_setup.build_opencode_overlay(
+                bridge_url=bridge_url_display,
+                served_model=model,
+                protocol=opencode_protocol,
+                max_output_tokens=max_output_tokens,
+                include_playwright=False,
+                include_agent=False,
+            )
+            worker_proc_env["OPENCODE_CONFIG_CONTENT"] = json.dumps(oc_overlay, separators=(",", ":"))
         worker_proc_env["QWEN4_RUN_ID"] = run_id
         worker_proc_cwd = str(host_target_workdir)
     else:
@@ -1096,6 +1162,9 @@ def main() -> int:
         ]
         print("[dispatch][DRY-RUN] English validation PASSED.")
         print(f"[dispatch][DRY-RUN] Harness  : {harness}" + (f" (protocol={opencode_protocol}, bridge={bridge_url_display})" if harness == "opencode" else ""))
+        if harness == "opencode":
+            fb_label = f"{fb_spec['opencode_model']} (enabled)" if (fb_spec["enabled"] and not args.no_fallback) else "disabled"
+            print(f"[dispatch][DRY-RUN] Fallback : {fb_label}")
         print(f"[dispatch][DRY-RUN] Sandbox  : {'host' if harness == 'opencode' else sandbox_mode}")
         if effective_test_cmd:
             print(f"[dispatch][DRY-RUN] Test cmd : ({test_runner}) {effective_test_cmd}")
@@ -1113,14 +1182,18 @@ def main() -> int:
     tests_before = count_test_declarations(host_target_workdir)
 
     print(f"[dispatch] Run ID     : {run_id}")
-    print(f"[dispatch] Harness    : {harness} | Mode: {task_mode} | Workspace: {workspace_dir}")
+    print(f"[dispatch] Harness    : {harness} | Route: {backend_route} | Mode: {task_mode} | Workspace: {workspace_dir}")
     if harness == "opencode":
-        print(f"[dispatch] Host CWD   : {host_target_workdir} (protocol={opencode_protocol}, bridge={bridge_url_display})")
+        if backend_route == "openrouter":
+            print(f"[dispatch] Host CWD   : {host_target_workdir} (OpenRouter 1M fallback: {opencode_model_arg})")
+        else:
+            print(f"[dispatch] Host CWD   : {host_target_workdir} (protocol={opencode_protocol}, bridge={bridge_url_display})")
     else:
         print(f"[dispatch] Container  : {container_name} (workdir={container_workdir}, sandbox={sandbox_mode})")
     if workspace_name:
         print(f"[dispatch] Workspace  : {workspace_name} ({workspace_dir})")
-    print(f"[dispatch] Endpoint   : {bridge_url_display if harness == 'opencode' else base_url} (model={model}, profile={profile})")
+    ep_display = "openrouter (OpenCode account)" if backend_route == "openrouter" else (bridge_url_display if harness == "opencode" else base_url)
+    print(f"[dispatch] Endpoint   : {ep_display} (model={model}, profile={profile})")
     print(f"[dispatch] Live watch : qwen4-worker watch --run {run_id} --all")
     print(f"[dispatch] Dispatching English work order ({len(work_order)} chars) ...")
 
@@ -1405,6 +1478,8 @@ def main() -> int:
         "run_id": run_id,
         "timestamp_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
         "harness": harness,
+        "backend_route": backend_route,
+        "fallback_reason": fallback_reason or None,
         "mode": task_mode,
         "status": overall_status,
         "profile": profile,
