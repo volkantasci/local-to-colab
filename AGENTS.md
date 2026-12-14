@@ -79,6 +79,10 @@ qwen4-worker workspace add agent-a /absolute/path/to/worktree-a
 qwen4-worker workspace add agent-b /absolute/path/to/project-b
 qwen4-worker workspace list
 
+# Self-register the current worktree:
+ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd -P)
+qwen4-worker workspace add <agent-name> "$ROOT"
+
 qwen4-worker dispatch --workspace agent-a \
   --task-name "implement-feature" \
   --test-cmd "pytest -q" \

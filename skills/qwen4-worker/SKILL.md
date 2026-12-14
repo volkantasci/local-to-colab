@@ -124,6 +124,11 @@ qwen4-worker workspace add agent-b /home/volkan/worktrees/project-b
 qwen4-worker workspace list
 qwen4-worker workspace resolve agent-a   # path<TAB>container
 
+# Self-registration from the agent's current worktree:
+ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd -P)
+qwen4-worker workspace add <agent-name> "$ROOT"
+qwen4-worker workspace resolve <agent-name>
+
 # Dispatch to that workspace; its container is started on demand if needed
 qwen4-worker dispatch --workspace agent-a \
   --task-name "implement-feature" \
@@ -155,7 +160,10 @@ Rules:
   profile's `parallel` slots (2 on `pro-a100-40gb`); extra requests queue.
 - Worktrees of the **same** repository can still use `parallel --worktrees` (with a single
   global workspace). Independent repos/worktrees should use per-task `workspace:` instead.
-- Remove a completed workspace with `qwen4-worker workspace remove NAME --stop`.
+- `workspace add` is idempotent for the same name (updates its path/container registration);
+  `workspace resolve` validates that the path still exists.
+- Remove a completed workspace with `qwen4-worker workspace remove NAME --stop`; this removes
+  the registry entry and stops only that workspace's container.
 - `qwen4-worker watch --multi --all` shows all concurrent runs; audit logs stay shared.
 
 ## 6. Cost Safety (Colab Compute Units)
