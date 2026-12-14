@@ -82,6 +82,17 @@ def build_provider_block(
     }
 
 
+def _build_playwright_mcp_command() -> list[str]:
+    """Build a reliable headless Playwright MCP launch command for the current host."""
+    cmd = ["npx", "-y", "@playwright/mcp@latest", "--headless"]
+    chrome_bin = shutil.which("google-chrome") or shutil.which("google-chrome-stable")
+    if not chrome_bin:
+        chromium_bin = shutil.which("chromium") or shutil.which("chromium-browser")
+        if chromium_bin:
+            cmd.extend(["--executable-path", chromium_bin])
+    return cmd
+
+
 def build_opencode_overlay(
     *,
     bridge_url: str,
@@ -154,7 +165,7 @@ def build_opencode_overlay(
             "servers": {
                 "playwright": {
                     "type": "local",
-                    "command": ["npx", "-y", "@playwright/mcp@latest"],
+                    "command": _build_playwright_mcp_command(),
                     "codemode": False,
                 }
             }
