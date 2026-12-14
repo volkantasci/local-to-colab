@@ -22,10 +22,10 @@ Before dispatching tasks in the current project:
 # 1. Check currently attached workspace and endpoint health
 qwen4-worker health
 
-# 2. For a single shared project, attach it to the default container (~1s, keeps Colab alive).
-#    For independent workdirs/worktrees, do NOT attach: use `workspace add` + `dispatch --workspace`
-#    (see section 5c); each workspace gets its own container and mount.
-qwen4-worker attach .
+# 2. Dispatch is isolated by default: the current git worktree is auto-registered and gets its
+#    own container. Do NOT attach to switch containers while other agents work.
+#    `--shared` is the explicit legacy opt-in for the single default container.
+#    (Only for legacy shared mode: qwen4-worker attach .)
 
 # 3. If Colab Qwen 4 is not running yet (ask/inform the user first since GPU uses compute units):
 qwen4-worker up --here
@@ -76,7 +76,7 @@ qwen4-worker watch --list         # list active runs only
 ```
 
 - Use `--task-file path/to/work_order.en.md` for long structured work orders.
-- Pass `--auto-attach` to automatically attach the current git repo root if not yet mounted.
+- `--auto-attach` is legacy shared-mode behavior; normal `dispatch` auto-isolates the current worktree. Use `--shared` only when you deliberately want the single default container.
 - **Host vs. Container verification:** `--test-cmd` runs inside the container (which ships `python3`, `pytest`, `ruff`, `pyyaml`, `uv`, `bubblewrap`, `socat`). When a target repo's `.venv/bin/python` symlinks to a host-only interpreter, pass `--host-test-cmd "<cmd>"` (or `--test-cmd "<cmd>" --test-on-host`) so verification executes on the host in `<WORKSPACE_DIR>/<workdir>`.
 - **Sandbox policy (`--sandbox-mode` / `WORKER_SANDBOX_MODE`):** Defaults to `container` — rootless Podman (`--userns=keep-id`) is the isolation boundary and explicitly overrides project `.claude/settings.local.json` `sandbox.enabled` / `failIfUnavailable` because the Linux kernel blocks nested `bwrap --proc /proc` inside rootless containers. Pass `--sandbox-mode bwrap` only on runtimes that permit nested `/proc` mounts.
 - `qwen4-worker health` pre-flights container tooling (`python3`, `pytest`, `ruff`, `pyyaml`), sandbox policy, fast Claude CLI startup in `/workspace`, and remote Colab `/health`.
@@ -114,11 +114,19 @@ After auditing and merging worktree branches, clean up with `qwen4-worker clean-
 
 The default `qwen4-claude-worker` container has a single `/workspace` mount. **Do not use
 `attach` to switch it while another agent is working** — attach restarts that container.
-For concurrent independent projects/worktrees, register each path once; every workspace
-gets its own container and its own single mount:
+**Default behavior is isolated:** `dispatch` auto-registers the current git worktree (or cwd)
+and starts its own `qwen4-claude-worker-auto-<slug>-<hash>` container with only that path
+mounted. `workspace add` is only needed when you want an explicit, stable name; `--shared`
+is the explicit legacy opt-in for the single default container.
+
+Explicit naming is optional; the default auto workspace is enough for most agents. Every
+workspace gets its own container and its own single mount:
 
 ```bash
-# Register an agent's worktree or project path (absolute path recommended)
+# Default: no registration needed; dispatch auto-isolates the current worktree
+qwen4-worker dispatch --task-name "implement-feature" --task "..."
+
+# Optional explicit name (stable across checkouts)
 qwen4-worker workspace add agent-a /home/volkan/Projects/dev/project-a
 qwen4-worker workspace add agent-b /home/volkan/worktrees/project-b
 qwen4-worker workspace list
@@ -153,8 +161,11 @@ tasks:
 ```
 
 Rules:
-- `--workspace NAME` resolves `~/.config/qwen4-worker/workspaces.json`; the container is
+- `--workspace NAME|auto` resolves `~/.config/qwen4-worker/workspaces.json`; `auto` (also the
+  default when omitted) registers the current git worktree. The container is
   `qwen4-claude-worker-<slug>` and mounts only that workspace path.
+- `--shared` is the explicit legacy exception: it uses the single `.env` `WORKSPACE_DIR`
+  container and is not the default.
 - Never mount a parent directory or `$HOME`; one workspace = one container = one mount.
 - The shared Colab inference endpoint is unchanged. Concurrency is bounded by the Colab
   profile's `parallel` slots (2 on `pro-a100-40gb`); extra requests queue.

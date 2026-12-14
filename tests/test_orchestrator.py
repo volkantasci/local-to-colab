@@ -2151,3 +2151,102 @@ def test_parallel_dispatch_forwards_workspace_to_single_task(
     assert result["workspace"] == "alpha"
     assert "--workspace" in captured["cmd"]
     assert "alpha" in captured["cmd"]
+
+
+def test_workspace_auto_registration_reuses_the_same_worktree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+
+    import workspaces
+
+    registry = tmp_path / "workspaces.json"
+    monkeypatch.setenv("QWEN4_WORKSPACES_FILE", str(registry))
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "checkout", "-q", "-b", "agent-feature"], check=True)
+
+    first = workspaces.ensure_for_path(repo, registry=registry)
+    (repo / "subdir").mkdir()
+    second = workspaces.ensure_for_path(repo / "subdir", registry=registry)
+    assert first["name"] == second["name"]
+    assert first["path"] == str(repo.resolve())
+    assert first["container"].startswith("qwen4-claude-worker-auto-")
+
+
+def test_dispatch_default_is_isolated_auto_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+    import sys
+
+    registry = tmp_path / "workspaces.json"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    env_file = tmp_path / ".env"
+    env_file.write_text("COLAB_PROFILE=pro-l4-24gb\n", encoding="utf-8")
+    env = os.environ.copy()
+    env["QWEN4_WORKSPACES_FILE"] = str(registry)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "dispatch.py"),
+            "--env-file",
+            str(env_file),
+            "--task-name",
+            "auto-smoke",
+            "--dry-run",
+            "--task",
+            "Create sandbox/auto_smoke.py with a hello function and add a pytest test.",
+        ],
+        cwd=str(repo),
+        text=True,
+        capture_output=True,
+        env=env,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "qwen4-claude-worker-auto-" in proc.stdout
+
+
+def test_parallel_default_auto_workspace_dry_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+    import sys
+
+    registry = tmp_path / "workspaces.json"
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    spec = tmp_path / "batch.yaml"
+    spec.write_text(
+        "tasks:\n"
+        "  - task_name: auto-par\n"
+        "    task: \"Create sandbox/auto_par.py with a hello function and add a pytest test.\"\n",
+        encoding="utf-8",
+    )
+    env_file = tmp_path / ".env"
+    env_file.write_text("COLAB_PROFILE=pro-l4-24gb\n", encoding="utf-8")
+    env = os.environ.copy()
+    env["QWEN4_WORKSPACES_FILE"] = str(registry)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "parallel_dispatch.py"),
+            "--env-file",
+            str(env_file),
+            "--spec",
+            str(spec),
+            "--dry-run",
+            "--max-workers",
+            "1",
+        ],
+        cwd=str(repo),
+        text=True,
+        capture_output=True,
+        env=env,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "workspace=auto-" in proc.stdout

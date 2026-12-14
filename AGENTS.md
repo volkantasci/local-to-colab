@@ -71,17 +71,20 @@ python3 ./scripts/dispatch.py \
 
 ### Independent per-workdir containers (recommended for concurrent agents)
 
-Do not use `attach` to switch a container while another agent is working. Register each
-worktree/workdir once; it gets its own container and single mount:
+`dispatch` is isolated by default: it auto-registers the current git worktree (or cwd) and
+uses its own container. Do not use `attach` to switch a container while another agent is
+working. `--shared` is the explicit legacy opt-in for the single default container.
 
 ```bash
-qwen4-worker workspace add agent-a /absolute/path/to/worktree-a
-qwen4-worker workspace add agent-b /absolute/path/to/project-b
-qwen4-worker workspace list
+# Normal case: no registration/attach needed
+qwen4-worker dispatch --task-name "implement-feature" --task "..."
 
-# Self-register the current worktree:
+# Optional explicit workspace name
+qwen4-worker workspace add agent-a /absolute/path/to/worktree-a
+qwen4-worker workspace list
 ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd -P)
 qwen4-worker workspace add <agent-name> "$ROOT"
+qwen4-worker workspace resolve <agent-name>
 
 qwen4-worker dispatch --workspace agent-a \
   --task-name "implement-feature" \

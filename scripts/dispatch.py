@@ -699,7 +699,7 @@ def main() -> int:
     parser.add_argument("--mode", choices=("code", "review"), default="code", help="Task mode: 'code' or strict read-only 'review'")
     parser.add_argument("--read-only", action="store_true", help="Shortcut for --mode review (fails hygiene check if repo changes)")
     parser.add_argument("--workdir", default=".", help="Subdirectory relative to /workspace inside container (default: .)")
-    parser.add_argument("--workspace", default="", help="Named workspace from `qwen4-worker workspace` (own container + mount)")
+    parser.add_argument("--workspace", default="", help="Workspace name or 'auto' (default: isolated auto workspace for the current worktree)")
     parser.add_argument("--test-cmd", default="", help="Shell command run after worker finishes (in container by default; add --test-on-host to run on host)")
     parser.add_argument("--test-on-host", action="store_true", help="Run --test-cmd on the host in <WORKSPACE_DIR>/<workdir> (uses host .venv/binaries instead of container)")
     parser.add_argument("--host-test-cmd", default="", help="Shell command run directly on the host in <WORKSPACE_DIR>/<workdir> (shortcut for --test-cmd + --test-on-host)")
@@ -711,6 +711,7 @@ def main() -> int:
     parser.add_argument("--allowed-tools", default="", help="Optional comma-separated Claude Code --allowed-tools restriction")
     parser.add_argument("--revision-of", default="", help="Previous run_id if this is a targeted revision order")
     parser.add_argument("--env-file", type=Path, default=ROOT_DIR / ".env", help="Path to .env file")
+    parser.add_argument("--shared", action="store_true", help="Use the legacy shared default container instead of an isolated workspace")
     parser.add_argument("--dry-run", action="store_true", help="Validate English prompt & print podman exec command without running")
     parser.add_argument("--skip-english-check", action="store_true", help="Bypass English validation (not recommended)")
     args = parser.parse_args()
@@ -745,16 +746,35 @@ def main() -> int:
     profile = cfg("COLAB_PROFILE", "pro-l4-24gb")
     task_mode = "review" if args.read_only else args.mode
     workspace_name = (args.workspace or "").strip()
+    shared = bool(args.shared)
+    if workspace_name and shared:
+        print("[dispatch][ERROR] --workspace and --shared are mutually exclusive.", file=sys.stderr)
+        return 2
     if workspace_name:
         try:
-            workspace_entry = workspaces.resolve(workspace_name)
+            workspace_entry = (
+                workspaces.ensure_for_path(Path.cwd(), persist=not args.dry_run)
+                if workspace_name == "auto"
+                else workspaces.resolve(workspace_name)
+            )
         except (KeyError, ValueError) as exc:
             print(f"[dispatch][ERROR] {exc}", file=sys.stderr)
             return 2
+        workspace_name = workspace_entry["name"]
         container_name = workspace_entry["container"]
         workspace_dir = Path(workspace_entry["path"]).resolve()
-    else:
+    elif shared:
         workspace_dir = Path(cfg("WORKSPACE_DIR", str(ROOT_DIR))).resolve()
+    else:
+        # Isolation is mandatory by default: auto-register the current git worktree.
+        try:
+            workspace_entry = workspaces.ensure_for_path(Path.cwd(), persist=not args.dry_run)
+        except (KeyError, ValueError) as exc:
+            print(f"[dispatch][ERROR] {exc}", file=sys.stderr)
+            return 2
+        workspace_name = workspace_entry["name"]
+        container_name = workspace_entry["container"]
+        workspace_dir = Path(workspace_entry["path"]).resolve()
     timeout_s = args.timeout if args.timeout is not None else int(cfg("WORKER_TIMEOUT_SECONDS", "1800"))
     stall_minutes = (
         args.stall_minutes
@@ -1200,6 +1220,7 @@ def main() -> int:
         "container_workdir": container_workdir,
         "workspace": workspace_name,
         "workspace_dir": str(workspace_dir),
+        "shared_container": shared,
         "sandbox_mode": sandbox_mode,
         "revision_of": args.revision_of or None,
         "changed_files": changed_files,

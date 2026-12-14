@@ -167,6 +167,7 @@ cmd_logs() {
 
 cmd_dispatch() {
   local auto_attach=0
+  local shared=0
   local has_workdir=0
   local has_workspace=0
   local ws_name=""
@@ -177,9 +178,14 @@ cmd_dispatch() {
         auto_attach=1
         shift
         ;;
+      --shared)
+        shared=1
+        pass_args+=("--shared")
+        shift
+        ;;
       --workspace)
         if [ -z "${2:-}" ]; then
-          echo "[qwen4-worker] ERROR: --workspace requires a name." >&2
+          echo "[qwen4-worker] ERROR: --workspace requires a name or 'auto'." >&2
           exit 2
         fi
         has_workspace=1
@@ -209,11 +215,33 @@ cmd_dispatch() {
     echo "[qwen4-worker] ERROR: --auto-attach and --workspace are mutually exclusive." >&2
     exit 2
   fi
+  if [ "${shared}" -eq 1 ] && [ "${has_workspace}" -eq 1 ]; then
+    echo "[qwen4-worker] ERROR: --shared and --workspace are mutually exclusive." >&2
+    exit 2
+  fi
+  if [ "${auto_attach}" -eq 1 ] && [ "${shared}" -eq 0 ]; then
+    shared=1
+    pass_args+=("--shared")
+  fi
 
-  local cwd_abs ws_abs rel_subdir=""
+  local cwd_abs rel_subdir=""
   cwd_abs="$(pwd -P)"
 
+  # Explicit workspace: resolve its path/container, then dispatch there.
   if [ "${has_workspace}" -eq 1 ]; then
+    if [ "${ws_name}" = "auto" ]; then
+      local auto_root
+      auto_root="$(git rev-parse --show-toplevel 2>/dev/null || echo "${cwd_abs}")"
+      if [[ "${cwd_abs}" == "${auto_root}" || "${cwd_abs}" == "${auto_root}/"* ]]; then
+        rel_subdir="${cwd_abs#"${auto_root}/"}"
+        [ "${cwd_abs}" = "${auto_root}" ] && rel_subdir="."
+      fi
+      if [ "${has_workdir}" -eq 0 ] && [ -n "${rel_subdir}" ]; then
+        pass_args=("--workdir" "${rel_subdir}" "${pass_args[@]}")
+      fi
+      exec "${PY}" "${ORCH_DIR}/scripts/dispatch.py" --env-file "${ENV_FILE}" "${pass_args[@]}"
+    fi
+
     local resolved ws_path ws_container
     resolved="$("${PY}" "${ORCH_DIR}/scripts/workspace_cli.py" resolve "${ws_name}" 2>/dev/null)" || true
     if [ -z "${resolved}" ]; then
@@ -235,44 +263,52 @@ cmd_dispatch() {
     exec "${PY}" "${ORCH_DIR}/scripts/dispatch.py" --env-file "${ENV_FILE}" "${pass_args[@]}"
   fi
 
-  ws_abs="$(get_env_val WORKSPACE_DIR)"
-
-  # Check if current directory is inside mounted WORKSPACE_DIR
-  if [ -n "${ws_abs}" ] && [[ "${cwd_abs}" == "${ws_abs}" || "${cwd_abs}" == "${ws_abs}/"* ]]; then
-    if [ "${cwd_abs}" = "${ws_abs}" ]; then
-      rel_subdir="."
-    else
-      rel_subdir="${cwd_abs#"${ws_abs}/"}"
-    fi
-  else
+  # Explicit legacy shared container (also used by --auto-attach).
+  if [ "${shared}" -eq 1 ]; then
+    local ws_abs
     if [ "${auto_attach}" -eq 1 ]; then
       local attach_root="${cwd_abs}"
       if git rev-parse --show-toplevel >/dev/null 2>&1; then
         attach_root="$(git rev-parse --show-toplevel)"
       fi
       cmd_attach "${attach_root}"
-      ws_abs="${attach_root}"
+    fi
+    ws_abs="$(get_env_val WORKSPACE_DIR)"
+    if [ -n "${ws_abs}" ] && [[ "${cwd_abs}" == "${ws_abs}" || "${cwd_abs}" == "${ws_abs}/"* ]]; then
       if [ "${cwd_abs}" = "${ws_abs}" ]; then
         rel_subdir="."
       else
         rel_subdir="${cwd_abs#"${ws_abs}/"}"
       fi
     elif [ "${has_workdir}" -eq 0 ]; then
-      echo "[qwen4-worker] ERROR: Current directory '${cwd_abs}' is NOT inside mounted WORKSPACE_DIR '${ws_abs}'." >&2
-      echo "[qwen4-worker] For an independent workdir/worktree, register its own container:" >&2
-      echo "  qwen4-worker workspace add <name> \"${cwd_abs}\"" >&2
-      echo "  qwen4-worker dispatch --workspace <name> ..." >&2
-      echo "[qwen4-worker] Or share the default container: 'qwen4-worker attach .' (or --auto-attach)." >&2
+      echo "[qwen4-worker] ERROR: Current directory '${cwd_abs}' is NOT inside shared WORKSPACE_DIR '${ws_abs}'." >&2
+      echo "[qwen4-worker] For an isolated workspace use (default):" >&2
+      echo "  qwen4-worker dispatch --task ..." >&2
+      echo "[qwen4-worker] Or deliberately use the shared container with --auto-attach." >&2
       exit 2
     fi
+    if [ "${has_workdir}" -eq 0 ] && [ -n "${rel_subdir}" ]; then
+      pass_args=("--workdir" "${rel_subdir}" "${pass_args[@]}")
+    fi
+    exec "${PY}" "${ORCH_DIR}/scripts/dispatch.py" --env-file "${ENV_FILE}" "${pass_args[@]}"
   fi
 
+  # Default: isolated auto workspace for the current git worktree.
+  local auto_root
+  auto_root="$(git rev-parse --show-toplevel 2>/dev/null || echo "${cwd_abs}")"
+  if [[ "${cwd_abs}" == "${auto_root}" || "${cwd_abs}" == "${auto_root}/"* ]]; then
+    if [ "${cwd_abs}" = "${auto_root}" ]; then
+      rel_subdir="."
+    else
+      rel_subdir="${cwd_abs#"${auto_root}/"}"
+    fi
+  fi
   if [ "${has_workdir}" -eq 0 ] && [ -n "${rel_subdir}" ]; then
     pass_args=("--workdir" "${rel_subdir}" "${pass_args[@]}")
   fi
-
-  exec "${PY}" "${ORCH_DIR}/scripts/dispatch.py" --env-file "${ENV_FILE}" "${pass_args[@]}"
+  exec "${PY}" "${ORCH_DIR}/scripts/dispatch.py" --env-file "${ENV_FILE}" --workspace auto "${pass_args[@]}"
 }
+
 
 cmd_workspace() {
   exec "${PY}" "${ORCH_DIR}/scripts/workspace_cli.py" "$@"
@@ -325,8 +361,8 @@ qwen4-worker — Global CLI for Local-to-Colab Qwen 4 Supervisor-Worker Orchestr
 Usage: qwen4-worker <command> [args...]
 
 Commands (run from ANY project directory):
-  attach [DIR]            Mount DIR (default: .) into the default Podman /workspace (~1s; restarts only that container)
-  workspace add|list|remove|resolve
+  attach [DIR]            Legacy shared mode: mount DIR into the default /workspace container
+  workspace add|auto|list|remove|resolve
                           Register independent workdirs; each gets its own container + mount
   up [--here] [FLAGS...]  Boot Colab Qwen 4 with CLI overrides (--profile, --gpu, --quant, --ctx-size,
                           --parallel, --reasoning, --no-mtp, --lazy-mode, --cache-kv, --save, --dry-run,
@@ -351,8 +387,9 @@ Commands (run from ANY project directory):
   ps                      List currently running worker tasks inside the Podman container
   shell                   Open interactive bash shell inside Podman worker at /workspace
   smoke-test              Run Phase 4 auth, SSE streaming & tool-calling smoke tests
-  dispatch [args...]      Dispatch a strict-English work order (--workspace NAME, --auto-attach,
-                          --test-cmd, --test-on-host, --host-test-cmd, --sandbox-mode container|bwrap)
+  dispatch [args...]      Dispatch English work order (isolated auto workspace by default;
+                          --workspace NAME|auto, --shared for legacy default, --test-cmd,
+                          --test-on-host, --host-test-cmd, --sandbox-mode container|bwrap)
   parallel [args...]      Run multiple English work orders concurrently (--spec, --worktrees,
                           --workspace NAME, --test-on-host, --sandbox-mode container|bwrap)
   clean-worktrees [DIR]   Remove temporary .qwen4-worktrees/ created by parallel mode

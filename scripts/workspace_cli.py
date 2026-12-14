@@ -36,6 +36,10 @@ def main() -> int:
     p_resolve = sub.add_parser("resolve", help="Print the workspace path and container name (tab-separated)")
     p_resolve.add_argument("name")
 
+    p_auto = sub.add_parser("auto", help="Register/reuse an auto workspace for the current worktree")
+    p_auto.add_argument("path", nargs="?", default=".")
+    p_auto.add_argument("--json", action="store_true")
+
     args = parser.parse_args()
     registry = _registry(args)
 
@@ -87,6 +91,14 @@ def main() -> int:
         if args.command == "resolve":
             entry = workspaces.resolve(args.name, registry=registry)
             print(f"{entry['path']}\t{entry['container']}")
+            return 0
+
+        if args.command == "auto":
+            entry = workspaces.ensure_for_path(args.path, registry=registry)
+            if args.json:
+                print(json.dumps(entry, indent=2))
+            else:
+                print(f"{entry['name']}\t{entry['path']}\t{entry['container']}")
             return 0
     except (ValueError, KeyError) as exc:
         print(f"[workspace] ERROR: {exc}", file=sys.stderr)

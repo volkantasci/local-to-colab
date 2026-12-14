@@ -162,6 +162,7 @@ def main() -> int:
 
     file_env = dispatch.load_env_file(args.env_file)
     global_workspace = (args.workspace or "").strip()
+    workspace_entry: dict[str, str] | None = None
     if global_workspace:
         try:
             workspace_entry = workspaces.resolve(global_workspace)
@@ -174,6 +175,18 @@ def main() -> int:
     min_chars = int(os.environ.get("DISPATCH_MIN_PROMPT_CHARS", file_env.get("DISPATCH_MIN_PROMPT_CHARS", "24")))
 
     tasks = load_batch_spec(args.spec)
+    task_workspaces = [str(item.get("workspace") or "").strip() for item in tasks]
+    if not global_workspace and not any(task_workspaces):
+        # Isolation is mandatory by default: auto-register the current git worktree
+        # and route every task without an explicit workspace there.
+        try:
+            # Persist even for --dry-run: the child dispatch processes resolve this name.
+            workspace_entry = workspaces.ensure_for_path(Path.cwd(), persist=True)
+        except (KeyError, ValueError) as exc:
+            print(f"[parallel][ERROR] {exc}", file=sys.stderr)
+            return 2
+        global_workspace = workspace_entry["name"]
+        workspace_dir = Path(workspace_entry["path"]).resolve()
 
     # Pre-validate EVERY work order strictly in English before provisioning worktrees or running workers
     print(f"[parallel] Pre-validating {len(tasks)} English work orders ...")
@@ -196,7 +209,6 @@ def main() -> int:
     batch_id = f"{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{secrets.token_hex(2)}"
     work_items: list[tuple[dict[str, Any], str, str]] = []
 
-    task_workspaces = [str(item.get("workspace") or "").strip() for item in tasks]
     if args.worktrees:
         incompatible = [w for w in task_workspaces if w and w != global_workspace]
         if incompatible:

@@ -7,9 +7,11 @@ Each registered workspace gets its own container name and a single bind mount
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -102,6 +104,76 @@ def remove(name: str, *, registry: Path | None = None) -> dict[str, str] | None:
         return None
     save(data, registry)
     return {"name": clean_name, **entry}
+
+
+def _git_root(path: Path) -> Path:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(path), "rev-parse", "--show-toplevel"],
+            text=True,
+            capture_output=True,
+        )
+    except OSError:
+        return path
+    if proc.returncode == 0 and proc.stdout.strip():
+        return Path(proc.stdout.strip()).resolve()
+    return path
+
+
+def _git_branch(root: Path) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--abbrev-ref", "HEAD"],
+            text=True,
+            capture_output=True,
+        )
+    except OSError:
+        return ""
+    branch = proc.stdout.strip()
+    return "" if branch in ("", "HEAD") else branch
+
+
+def ensure_for_path(
+    path: str | Path = ".",
+    *,
+    registry: Path | None = None,
+    persist: bool = True,
+) -> dict[str, str]:
+    """Reuse a registered workspace for this path, or auto-create one.
+
+    The git worktree root is preferred over a nested subdirectory. The generated name is
+    stable (`auto-<branch-or-dir>-<path-hash>`), so repeated dispatches reuse the same
+    container instead of creating a new one.
+    """
+    target = Path(path).expanduser()
+    if target.is_file():
+        target = target.parent
+    target = target.resolve()
+    root = _git_root(target)
+    if root in (Path("/"), Path.home()):
+        raise ValueError(f"Refusing to auto-register unsafe workspace path: {root}")
+
+    data = load(registry)
+    for name, entry in data["workspaces"].items():
+        try:
+            if Path(entry.get("path", "")).expanduser().resolve() == root:
+                return {
+                    "name": name,
+                    "path": str(root),
+                    "container": str(entry.get("container") or default_container_name(slugify(name))),
+                }
+        except OSError:
+            continue
+
+    branch = _git_branch(root)
+    label = branch or root.name or "workspace"
+    digest = hashlib.sha1(str(root).encode("utf-8")).hexdigest()[:6]
+    name = f"auto-{slugify(label)[:24]}-{digest}"
+    entry = {"path": str(root), "container": default_container_name(slugify(name))}
+    if persist:
+        data["workspaces"][name] = entry
+        save(data, registry)
+    return {"name": name, **entry}
 
 
 def list_entries(*, registry: Path | None = None) -> list[dict[str, str]]:
