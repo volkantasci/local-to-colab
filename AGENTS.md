@@ -8,6 +8,7 @@ Supervisor Agent (Host: Antigravity CLI / Claude Code CLI / OpenCode CLI)
    │  2. Dispatches via: python3 ./scripts/dispatch.py ...
    ▼
 Persistent Rootless Podman Worker (`qwen4-claude-worker`, `--userns=keep-id`)
+   │  (or one per-workdir container: `qwen4-claude-worker-<slug>` via `workspace add`)
    │  Claude Code CLI (`claude --bare -p --output-format json`)
    │  Executes edits, refactoring, boilerplate, and tests inside `/workspace`
    ▼  HTTPS + Bearer/x-api-key auth (Cloudflare Tunnel)
@@ -67,6 +68,26 @@ python3 ./scripts/dispatch.py \
   --test-cmd "pytest -q" \
   --task "Create parser.py implementing parse_records(text: str) -> list[dict] with strict validation, plus comprehensive unit tests in test_parser.py, and run pytest -q to confirm all tests pass."
 ```
+
+### Independent per-workdir containers (recommended for concurrent agents)
+
+Do not use `attach` to switch a container while another agent is working. Register each
+worktree/workdir once; it gets its own container and single mount:
+
+```bash
+qwen4-worker workspace add agent-a /absolute/path/to/worktree-a
+qwen4-worker workspace add agent-b /absolute/path/to/project-b
+qwen4-worker workspace list
+
+qwen4-worker dispatch --workspace agent-a \
+  --task-name "implement-feature" \
+  --test-cmd "pytest -q" \
+  --task "C1. ... C2. ... End with REPORT COMPLETE."
+```
+
+`parallel` accepts a global `--workspace NAME` or a per-task `workspace:` field in the batch
+YAML. The default Colab endpoint is shared; concurrency is bounded by its `parallel` slots.
+Remove a finished workspace with `qwen4-worker workspace remove NAME --stop`.
 
 ### From a structured English work-order file (recommended for complex tasks)
 ```bash

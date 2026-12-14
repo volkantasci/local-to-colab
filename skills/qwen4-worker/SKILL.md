@@ -5,7 +5,9 @@ description: >-
   project directory to the persistent rootless Podman Claude Code CLI worker(s) backed by
   quantized Qwen 4 on Google Colab using the `qwen4-worker` CLI. Use whenever the user asks
   to use the Qwen 4 worker, offload implementation to Colab/Podman sub-agent(s), run parallel
-  Qwen 4 coding workers, or manage the Colab Qwen 4 GPU server (`up`, `down`, `guard`, `attach`, `health`).
+  Qwen 4 coding workers, run independent per-workdir/worktree worker containers with
+  `workspace add` + `dispatch --workspace`, or manage the Colab Qwen 4 GPU server
+  (`up`, `down`, `guard`, `attach`, `health`).
 ---
 
 # Skill: Qwen 4 Supervisor-Worker Orchestrator (`qwen4-worker`)
@@ -20,7 +22,9 @@ Before dispatching tasks in the current project:
 # 1. Check currently attached workspace and endpoint health
 qwen4-worker health
 
-# 2. If the current project is not yet mounted at /workspace, attach it (~1s, keeps Colab alive):
+# 2. For a single shared project, attach it to the default container (~1s, keeps Colab alive).
+#    For independent workdirs/worktrees, do NOT attach: use `workspace add` + `dispatch --workspace`
+#    (see section 5c); each workspace gets its own container and mount.
 qwen4-worker attach .
 
 # 3. If Colab Qwen 4 is not running yet (ask/inform the user first since GPU uses compute units):

@@ -259,7 +259,10 @@ cmd_dispatch() {
       fi
     elif [ "${has_workdir}" -eq 0 ]; then
       echo "[qwen4-worker] ERROR: Current directory '${cwd_abs}' is NOT inside mounted WORKSPACE_DIR '${ws_abs}'." >&2
-      echo "[qwen4-worker] Run 'qwen4-worker attach .' first (or pass --auto-attach)." >&2
+      echo "[qwen4-worker] For an independent workdir/worktree, register its own container:" >&2
+      echo "  qwen4-worker workspace add <name> \"${cwd_abs}\"" >&2
+      echo "  qwen4-worker dispatch --workspace <name> ..." >&2
+      echo "[qwen4-worker] Or share the default container: 'qwen4-worker attach .' (or --auto-attach)." >&2
       exit 2
     fi
   fi
