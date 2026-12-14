@@ -162,6 +162,11 @@ def build_llama_server_cmd(
     api_key: str,
     *,
     mtp_enabled: bool | None = None,
+    spec_mode: str | None = None,
+    dflash_path: Path | None = None,
+    n_cpu_moe: int | None = None,
+    moe_cache_mib: int | None = None,
+    moe_cache_cpu_share: float | None = None,
     reasoning_effort: str | None = None,
     mmproj_path: Path | None = None,
     mmproj_offload: bool | None = None,
@@ -169,6 +174,9 @@ def build_llama_server_cmd(
     sampling = defaults["sampling"]
     spec_cfg = defaults.get("speculative") or {}
     use_mtp = bool(spec_cfg.get("enabled", True)) if mtp_enabled is None else mtp_enabled
+    eff_spec_mode = (spec_mode or str(profile.get("spec_mode") or spec_cfg.get("mode", "mtp"))).strip().lower()
+    if not use_mtp and spec_mode is None:
+        eff_spec_mode = "off"
     effort = (reasoning_effort or str(defaults.get("reasoning_effort", "low"))).strip().lower()
     effective_reasoning = "off" if effort == "off" else str(profile["reasoning"])
     has_cpu_override = bool(profile.get("override_tensors"))
@@ -232,10 +240,28 @@ def build_llama_server_cmd(
     ])
     if profile.get("kv_unified", True):
         cmd.append("--kv-unified")
-    if use_mtp:
+    if eff_spec_mode == "dflash2" and dflash_path is not None:
+        draft_n_max = int(profile.get("spec_draft_n_max", spec_cfg.get("dflash2_draft_n_max", 7)))
+        cmd.extend([
+            "--spec-type", "draft-dflash2",
+            "--spec-draft-model", str(dflash_path),
+            "--spec-draft-ngl", "99",
+            "--spec-draft-n-max", str(draft_n_max),
+        ])
+    elif eff_spec_mode != "off" and use_mtp:
         spec_type = str(spec_cfg.get("type", "draft-mtp"))
         draft_n_max = int(profile.get("spec_draft_n_max", spec_cfg.get("draft_n_max", 3)))
         cmd.extend(["--spec-type", spec_type, "--spec-draft-n-max", str(draft_n_max)])
+    eff_n_cpu_moe = int(profile.get("n_cpu_moe", 0) or 0) if n_cpu_moe is None else int(n_cpu_moe)
+    eff_moe_cache = int(profile.get("moe_cache_mib", 0) or 0) if moe_cache_mib is None else int(moe_cache_mib)
+    if eff_n_cpu_moe >= 40:
+        cmd.append("--cpu-moe")
+    elif eff_n_cpu_moe > 0:
+        cmd.extend(["--n-cpu-moe", str(eff_n_cpu_moe)])
+    if eff_moe_cache > 0:
+        cmd.extend(["--moe-cache-mib", str(eff_moe_cache)])
+    if moe_cache_cpu_share is not None:
+        cmd.extend(["--moe-cache-cpu-share", str(moe_cache_cpu_share)])
     if effort in ("xhigh", "high", "low", "off"):
         cmd.extend(["--chat-template-kwargs", json.dumps({"reasoning_effort": effort})])
     for ot in profile.get("override_tensors", []):

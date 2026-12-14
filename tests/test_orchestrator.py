@@ -2692,3 +2692,78 @@ def test_dispatch_opencode_harness_dry_run_telemetry_and_watch(
     )
     assert "--harness" in captured["cmd"]
     assert "opencode" in captured["cmd"]
+
+
+def test_dflash2_spec_mode_moe_cache_and_ultra_ubatch() -> None:
+    import colab_config
+
+    sys.path.insert(0, str(ROOT / "colab"))
+    import launch_server
+
+    # ultra-a100-80gb defaults to dflash2 (draft_n_max=7) + ubatch=2048 and stays SAFE with vision
+    ultra = colab_config.resolve_config(
+        cli_overrides={"profile": "ultra-a100-80gb", "vision": True},
+        env_dict={},
+    )
+    assert ultra.spec_mode == "dflash2"
+    assert ultra.mtp_draft_max == 7
+    assert ultra.ubatch_size == 2048
+    assert ultra.dflash_file == "MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf"
+    est_ultra = colab_config.estimate_vram_and_speed(ultra)
+    assert est_ultra["status"] == "SAFE"
+
+    # Explicit --spec-mode mtp switches back to draft_n_max=3
+    ultra_mtp = colab_config.resolve_config(
+        cli_overrides={"profile": "ultra-a100-80gb", "spec_mode": "mtp"},
+        env_dict={},
+    )
+    assert ultra_mtp.spec_mode == "mtp"
+    assert ultra_mtp.mtp_draft_max == 3
+
+    # MoE expert cache reduces GPU weight footprint on 16GB T4 with 4-bit quant
+    t4_4bit_cached = colab_config.resolve_config(
+        cli_overrides={
+            "profile": "free-t4-16gb",
+            "quant": "UD-IQ4_XS",
+            "n_cpu_moe": 40,
+            "moe_cache_mib": 9216,
+            "moe_cache_cpu_share": 0.25,
+        },
+        env_dict={},
+    )
+    est_t4 = colab_config.estimate_vram_and_speed(t4_4bit_cached)
+    assert est_t4["status"] in ("SAFE", "TIGHT")
+    preview = colab_config.build_cli_preview(t4_4bit_cached)
+    assert "--n-cpu-moe 40" in preview
+    assert "--moe-cache-mib 9216" in preview
+    assert "--moe-cache-cpu-share 0.25" in preview
+
+    # launch_server.build_llama_server_cmd emits draft-dflash2 and MoE cache flags accurately
+    cfg_raw = colab_config.load_profiles()
+    cmd_df = launch_server.build_llama_server_cmd(
+        Path("/bin/llama-server"),
+        Path("/models/m.gguf"),
+        cfg_raw["profiles"]["ultra-a100-80gb"],
+        cfg_raw["defaults"],
+        "secret",
+        spec_mode="dflash2",
+        dflash_path=Path("/models/MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf"),
+    )
+    assert "--spec-type" in cmd_df and "draft-dflash2" in cmd_df
+    assert "--spec-draft-model" in cmd_df and "/models/MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf" in cmd_df
+    assert "--spec-draft-ngl" in cmd_df and "99" in cmd_df
+    assert "--spec-draft-n-max" in cmd_df and "7" in cmd_df
+
+    cmd_moe = launch_server.build_llama_server_cmd(
+        Path("/bin/llama-server"),
+        Path("/models/m.gguf"),
+        cfg_raw["profiles"]["pro-l4-24gb"],
+        cfg_raw["defaults"],
+        "secret",
+        n_cpu_moe=24,
+        moe_cache_mib=10240,
+        moe_cache_cpu_share=0.2,
+    )
+    assert "--n-cpu-moe" in cmd_moe and "24" in cmd_moe
+    assert "--moe-cache-mib" in cmd_moe and "10240" in cmd_moe
+    assert "--moe-cache-cpu-share" in cmd_moe and "0.2" in cmd_moe

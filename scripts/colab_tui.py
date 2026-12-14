@@ -88,10 +88,17 @@ REASONING_OPTIONS: list[tuple[str, str]] = [
     ("auto  — Model default", "auto"),
 ]
 
+SPEC_MODE_OPTIONS: list[tuple[str, str]] = [
+    ("dflash2 ★ (block-diffusion, 7 tok/pass)", "dflash2"),
+    ("mtp     — built-in MTP head (3 tok/pass)", "mtp"),
+    ("off     — disable speculative decoding", "off"),
+]
+
 MTP_DRAFT_OPTIONS: list[tuple[str, int]] = [
     ("2 tokens", 2),
-    ("3 tokens ★ (optimal)", 3),
+    ("3 tokens ★ (MTP optimal)", 3),
     ("4 tokens", 4),
+    ("7 tokens ★ (DFlash2 block_size=8)", 7),
 ]
 
 BATCH_OPTIONS: list[tuple[str, int]] = [
@@ -104,7 +111,16 @@ BATCH_OPTIONS: list[tuple[str, int]] = [
 UBATCH_OPTIONS: list[tuple[str, int]] = [
     ("256  (ultra-low VRAM)", 256),
     ("512  ★ (L4 + MTP safe)", 512),
-    ("1024 (A100 / H100 fast prefill)", 1024),
+    ("1024 (A100 40GB fast prefill)", 1024),
+    ("2048 (A100 80GB / H100 max prefill)", 2048),
+]
+
+MOE_CACHE_OPTIONS: list[tuple[str, int]] = [
+    ("0 MiB    — Disabled (all experts in VRAM ★)", 0),
+    ("6144 MiB — 6 GiB GPU hot-expert cache", 6144),
+    ("9216 MiB — 9 GiB GPU cache (16GB T4 4-bit)", 9216),
+    ("12288 MiB — 12 GiB GPU cache (24GB L4 long-ctx)", 12288),
+    ("16384 MiB — 16 GiB GPU cache", 16384),
 ]
 
 TEMP_OPTIONS: list[tuple[str, str]] = [

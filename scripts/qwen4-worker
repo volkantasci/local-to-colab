@@ -365,7 +365,8 @@ Commands (run from ANY project directory):
   workspace add|auto|list|remove|resolve
                           Register independent workdirs; each gets its own container + mount
   up [--here] [FLAGS...]  Boot Colab Qwen 4 with CLI overrides (--profile, --gpu, --quant, --ctx-size,
-                          --parallel, --reasoning, --no-mtp, --vision, --no-mmproj-offload, --lazy-mode,
+                          --parallel, --reasoning, --spec-mode dflash2|mtp|off, --dflash2, --no-mtp,
+                          --n-cpu-moe N, --moe-cache-mib N, --vision, --no-mmproj-offload, --lazy-mode,
                           --cache-kv, --save, --dry-run, --guard to auto-start keepalive/idle-stop)
   bridge start|stop|restart|status|serve
                           Manage the fixed local loopback bridge (http://127.0.0.1:4141) that hot-reloads

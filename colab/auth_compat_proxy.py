@@ -44,6 +44,7 @@ ACTIVE_PROFILE = os.environ.get("ACTIVE_PROFILE", "unknown")
 ACTIVE_ENGINE = os.environ.get("ACTIVE_ENGINE", "llama_cpp")
 PROXY_REASONING_EFFORT = os.environ.get("PROXY_REASONING_EFFORT", "auto").strip().lower()
 PROXY_MTP_ENABLED = os.environ.get("PROXY_MTP_ENABLED", "1") == "1"
+PROXY_SPEC_MODE = os.environ.get("PROXY_SPEC_MODE", "mtp" if PROXY_MTP_ENABLED else "off").strip().lower()
 PROXY_VISION_ENABLED = os.environ.get("PROXY_VISION_ENABLED", "0") == "1"
 PROXY_MMPROJ_OFFLOAD = os.environ.get("PROXY_MMPROJ_OFFLOAD", "0") == "1"
 PROXY_SLOT_CTX_SIZE = int(os.environ.get("PROXY_SLOT_CTX_SIZE", "65536"))
@@ -557,6 +558,7 @@ async def health(request: Request) -> Response:
             "engine": ACTIVE_ENGINE,
             "reasoning_effort": PROXY_REASONING_EFFORT,
             "mtp_enabled": PROXY_MTP_ENABLED,
+            "spec_mode": PROXY_SPEC_MODE,
             "vision_enabled": PROXY_VISION_ENABLED,
             "mmproj_offload": PROXY_MMPROJ_OFFLOAD,
             "slot_ctx_size": PROXY_SLOT_CTX_SIZE,

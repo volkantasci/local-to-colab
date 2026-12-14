@@ -19,11 +19,17 @@ defaults:
   backend_port: 18081
   proxy_host: 127.0.0.1
   proxy_port: 18080
-  # Built-in MTP speculative decoding (already embedded in every Unsloth Qwen4 GGUF; ~1.5x lossless speedup)
+  # Speculative decoding defaults:
+  #   - `draft-mtp`     : Built-in MTP head (embedded in every Unsloth Qwen4 GGUF; ~1.5x lossless speedup)
+  #   - `draft-dflash2` : Unsloth DFlash2 block-diffusion drafter (395M, block_size=8 -> 7 tokens/pass; ~1.7-2x lossless speedup)
   speculative:
     enabled: true
+    mode: mtp
     type: draft-mtp
     draft_n_max: 3
+    dflash2_file: MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf
+    dflash2_file_compact: MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf
+    dflash2_draft_n_max: 7
   # Default Qwen4 worker reasoning effort (xhigh | high | low | off | auto).
   # 'low' is recommended for Supervisor->Worker execution (2-3x faster turnaround when specs are crisp).
   reasoning_effort: low
@@ -64,7 +70,11 @@ profiles:
     parallel: 1
     load_mode: mmap
     lazy_mode: "on"
+    spec_mode: mtp
     spec_draft_n_max: 3
+    dflash_file: MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf
+    n_cpu_moe: 0
+    moe_cache_mib: 0
     override_tensors:
       - "per_layer_token_embd=CPU"
     flash_attn: "on"
@@ -102,7 +112,11 @@ profiles:
     kv_unified: true
     load_mode: none
     lazy_mode: "off"
+    spec_mode: mtp
     spec_draft_n_max: 3
+    dflash_file: MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf
+    n_cpu_moe: 0
+    moe_cache_mib: 0
     override_tensors:
       - "per_layer_token_embd=CPU"
     flash_attn: "on"
@@ -139,7 +153,11 @@ profiles:
     kv_unified: true
     load_mode: none
     lazy_mode: "off"
-    spec_draft_n_max: 3
+    spec_mode: dflash2
+    spec_draft_n_max: 7
+    dflash_file: MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf
+    n_cpu_moe: 0
+    moe_cache_mib: 0
     override_tensors:
       - "per_layer_token_embd=CPU"
     flash_attn: "on"
@@ -170,13 +188,17 @@ profiles:
     estimated_vram_gb: 64.0
     ctx_size: 262144
     batch_size: 4096
-    ubatch_size: 1024
+    ubatch_size: 2048
     n_gpu_layers: 99
     parallel: 4
     kv_unified: true
     load_mode: mmap
     lazy_mode: "off"
-    spec_draft_n_max: 3
+    spec_mode: dflash2
+    spec_draft_n_max: 7
+    dflash_file: MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf
+    n_cpu_moe: 0
+    moe_cache_mib: 0
     override_tensors: []
     flash_attn: "on"
     cache_type_k: q8_0

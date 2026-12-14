@@ -237,7 +237,19 @@ def print_config_table(eff: colab_config.EffectiveColabConfig) -> None:
             ("batch_size / ubatch_size", f"{eff.batch_size} / {eff.ubatch_size}"),
             ("lazy_mode", eff.lazy_mode),
             ("cache_kv", eff.cache_kv),
-            ("enable_mtp", f"{eff.enable_mtp} (draft_n_max={eff.mtp_draft_max})"),
+            (
+                "speculative",
+                f"dflash2 ({eff.dflash_file}, draft_n_max={eff.mtp_draft_max})"
+                if (eff.enable_mtp and eff.spec_mode == "dflash2")
+                else (f"mtp (built-in, draft_n_max={eff.mtp_draft_max})" if (eff.enable_mtp and eff.spec_mode != "off") else "OFF"),
+            ),
+            (
+                "moe_cache",
+                f"n_cpu_moe={eff.n_cpu_moe}, cache={eff.moe_cache_mib} MiB"
+                + (f", cpu_share={eff.moe_cache_cpu_share}" if eff.moe_cache_cpu_share is not None else "")
+                if (eff.n_cpu_moe > 0 or eff.moe_cache_mib > 0)
+                else "OFF (100% GPU experts)",
+            ),
             (
                 "vision (mmproj)",
                 f"ON ({eff.mmproj_file}, {'GPU' if eff.mmproj_offload else 'CPU / 0 VRAM'})"
@@ -251,7 +263,7 @@ def print_config_table(eff: colab_config.EffectiveColabConfig) -> None:
         ]
         source_keys = [
             "profile", "gpu", "use_vllm", "quant", "ctx_size", "parallel", "batch_size",
-            "lazy_mode", "cache_kv", "enable_mtp", "vision", "reasoning_effort", "temp", "idle_timeout_minutes", "session",
+            "lazy_mode", "cache_kv", "spec_mode", "moe_cache_mib", "vision", "reasoning_effort", "temp", "idle_timeout_minutes", "session",
         ]
         for (label, val), sk in zip(rows, source_keys):
             src = eff.sources.get(sk, "profile")
@@ -288,7 +300,12 @@ def extract_cli_overrides(args: argparse.Namespace) -> dict[str, Any]:
         ("lazy_mode", "lazy_mode"),
         ("cache_kv", "cache_kv"),
         ("enable_mtp", "enable_mtp"),
+        ("spec_mode", "spec_mode"),
+        ("dflash_file", "dflash_file"),
         ("mtp_draft_max", "mtp_draft_max"),
+        ("n_cpu_moe", "n_cpu_moe"),
+        ("moe_cache_mib", "moe_cache_mib"),
+        ("moe_cache_cpu_share", "moe_cache_cpu_share"),
         ("reasoning", "reasoning_effort"),
         ("temp", "temp"),
         ("top_p", "top_p"),
@@ -473,7 +490,11 @@ def cmd_up(args: argparse.Namespace) -> int:
         "COLAB_LAZY_MODE": eff.lazy_mode,
         "COLAB_CACHE_KV": eff.cache_kv,
         "COLAB_ENABLE_MTP": "1" if eff.enable_mtp else "0",
+        "COLAB_SPEC_MODE": eff.spec_mode,
+        "COLAB_DFLASH_FILE": eff.dflash_file,
         "COLAB_MTP_DRAFT_MAX": str(eff.mtp_draft_max),
+        "COLAB_N_CPU_MOE": str(eff.n_cpu_moe),
+        "COLAB_MOE_CACHE_MIB": str(eff.moe_cache_mib),
         "COLAB_REASONING_EFFORT": eff.reasoning_effort,
         "COLAB_TEMP": str(eff.temp),
         "COLAB_TOP_P": str(eff.top_p),
@@ -483,6 +504,8 @@ def cmd_up(args: argparse.Namespace) -> int:
         "COLAB_MMPROJ_FILE": eff.mmproj_file,
         "COLAB_MMPROJ_OFFLOAD": "1" if eff.mmproj_offload else "0",
     }
+    if eff.moe_cache_cpu_share is not None:
+        remote_env["COLAB_MOE_CACHE_CPU_SHARE"] = str(eff.moe_cache_cpu_share)
     if os.environ.get("HF_TOKEN"):
         remote_env["HF_TOKEN"] = os.environ["HF_TOKEN"]
     if eff.idle_timeout_minutes > 0:
@@ -636,7 +659,14 @@ def cmd_config(args: argparse.Namespace) -> int:
             "cache_kv": "COLAB_CACHE_KV",
             "enable_mtp": "COLAB_ENABLE_MTP",
             "mtp": "COLAB_ENABLE_MTP",
+            "spec": "COLAB_SPEC_MODE",
+            "spec_mode": "COLAB_SPEC_MODE",
+            "dflash_file": "COLAB_DFLASH_FILE",
             "mtp_draft_max": "COLAB_MTP_DRAFT_MAX",
+            "n_cpu_moe": "COLAB_N_CPU_MOE",
+            "moe_cache": "COLAB_MOE_CACHE_MIB",
+            "moe_cache_mib": "COLAB_MOE_CACHE_MIB",
+            "moe_cache_cpu_share": "COLAB_MOE_CACHE_CPU_SHARE",
             "reasoning": "COLAB_REASONING_EFFORT",
             "reasoning_effort": "COLAB_REASONING_EFFORT",
             "temp": "COLAB_TEMP",
@@ -668,7 +698,7 @@ def cmd_config(args: argparse.Namespace) -> int:
         merged_env = colab_config.load_env_file(env_file)
         if "COLAB_PROFILE" in updates and len(updates) == 1:
             # Switching profile alone clears stale hardware overrides so new profile defaults take effect
-            for stale_k in ("COLAB_GPU", "COLAB_HIGH_MEM", "COLAB_QUANT", "COLAB_CTX_SIZE", "COLAB_PARALLEL", "COLAB_BATCH_SIZE", "COLAB_UBATCH_SIZE", "COLAB_LAZY_MODE", "COLAB_CACHE_KV", "COLAB_USE_VLLM", "COLAB_MMPROJ_OFFLOAD"):
+            for stale_k in ("COLAB_GPU", "COLAB_HIGH_MEM", "COLAB_QUANT", "COLAB_CTX_SIZE", "COLAB_PARALLEL", "COLAB_BATCH_SIZE", "COLAB_UBATCH_SIZE", "COLAB_LAZY_MODE", "COLAB_CACHE_KV", "COLAB_USE_VLLM", "COLAB_MMPROJ_OFFLOAD", "COLAB_SPEC_MODE", "COLAB_DFLASH_FILE", "COLAB_MTP_DRAFT_MAX", "COLAB_N_CPU_MOE", "COLAB_MOE_CACHE_MIB", "COLAB_MOE_CACHE_CPU_SHARE"):
                 merged_env.pop(stale_k, None)
             colab_config.reset_env_overrides(env_file, profile=updates["COLAB_PROFILE"], source="config-set-profile")
         merged_env.update(updates)
@@ -1431,9 +1461,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--ubatch-size", type=int, default=None, help="Override physical ubatch size")
     p_up.add_argument("--lazy-mode", choices=colab_config.ALLOWED_LAZY_MODES, default=None, help="Engram mmap lazy mode (on=disk, off=RAM)")
     p_up.add_argument("--cache-kv", choices=colab_config.ALLOWED_KV_TYPES, default=None, help="KV cache quantization (q8_0, q4_0, f16)")
-    p_up.add_argument("--mtp", dest="enable_mtp", action="store_true", default=None, help="Enable built-in MTP speculative decoding")
-    p_up.add_argument("--no-mtp", dest="enable_mtp", action="store_false", help="Disable built-in MTP speculative decoding")
-    p_up.add_argument("--mtp-draft-max", type=int, default=None, help="MTP draft tokens per step (1-8, recommended: 3)")
+    p_up.add_argument("--mtp", dest="enable_mtp", action="store_true", default=None, help="Enable speculative decoding")
+    p_up.add_argument("--no-mtp", dest="enable_mtp", action="store_false", help="Disable speculative decoding")
+    p_up.add_argument("--spec-mode", dest="spec_mode", choices=colab_config.ALLOWED_SPEC_MODES, default=None, help="Speculative drafter mode: dflash2 (block-diffusion, fastest), mtp (built-in), or off")
+    p_up.add_argument("--dflash2", dest="spec_mode", action="store_const", const="dflash2", help="Shortcut for --spec-mode dflash2")
+    p_up.add_argument("--dflash-file", dest="dflash_file", default=None, help="Override DFlash2 GGUF path in HF repo (default: MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf)")
+    p_up.add_argument("--mtp-draft-max", type=int, default=None, help="Speculative draft tokens per step (1-16; recommended: 7 for dflash2, 3 for mtp)")
+    p_up.add_argument("--n-cpu-moe", dest="n_cpu_moe", type=int, default=None, help="Offload MoE experts of first N layers to CPU RAM (0=all GPU, 40=all CPU; pair with --moe-cache-mib for T4/L4)")
+    p_up.add_argument("--moe-cache-mib", dest="moe_cache_mib", type=int, default=None, help="GPU LRU cache size in MiB for CPU-offloaded MoE experts (e.g. 9216 on 16GB T4, 12288 on 24GB L4)")
+    p_up.add_argument("--moe-cache-cpu-share", dest="moe_cache_cpu_share", type=float, default=None, help="Fraction (0.0-1.0) of MoE cache misses computed on CPU")
     p_up.add_argument("--reasoning", choices=colab_config.ALLOWED_REASONING_EFFORTS, default=None, help="Qwen 4 reasoning effort (low, high, xhigh, off, auto)")
     p_up.add_argument("--temp", type=float, default=None, help="Sampling temperature (0.0-2.0)")
     p_up.add_argument("--top-p", type=float, default=None, help="Sampling top_p (0.0-1.0]")
