@@ -71,7 +71,7 @@ colab-down:
 	@$(PYTHON) ./scripts/colab_remote.py down
 
 colab-tui:
-	@$(PYTHON) ./scripts/colab_tui.py
+	@$(PYTHON) ./scripts/qwen_tui.py
 
 colab-config:
 	@$(PYTHON) ./scripts/colab_remote.py config show

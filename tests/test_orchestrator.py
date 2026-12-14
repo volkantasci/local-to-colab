@@ -1900,3 +1900,129 @@ async def test_colab_tui_guard_switch_persists_and_launches_with_guard(tmp_path:
     assert app.return_value == "launch"
     assert app._launch_guard is True
     assert colab_config.load_env_file(env_file)["COLAB_GUARD_ENABLED"] == "1"
+
+
+@pytest.mark.asyncio
+async def test_qwen_tui_keyboard_sections_editor_and_save(tmp_path: Path) -> None:
+    pytest.importorskip("textual")
+    import colab_config
+    import qwen_tui
+    from textual.widgets import Select
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "COLAB_PROFILE=pro-l4-24gb\n"
+        "COLAB_API_KEY=qwen4_tui_keyboard_secret_123456\n",
+        encoding="utf-8",
+    )
+
+    app = qwen_tui.QwenTuiApp(env_path=env_file)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        assert len(app.query_one("#sections").children) == 6
+        assert "pro-l4-24gb" in str(app.query_one("#status").render())
+
+        await pilot.press("j")
+        await pilot.pause()
+        assert app.query_one("#sections").index == 1
+
+        await pilot.press("enter")
+        await pilot.pause()
+        assert isinstance(app.screen, qwen_tui.EditorScreen)
+        app.screen.query_one("#ed-quant", Select).value = "UD-Q3_K_XL"
+        await pilot.pause()
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+
+        assert app.cfg.quant == "UD-Q3_K_XL"
+        assert app.dirty is True
+        await pilot.press("s")
+        await pilot.pause()
+        assert colab_config.load_env_file(env_file)["COLAB_QUANT"] == "UD-Q3_K_XL"
+
+        await pilot.press("q")
+        await pilot.pause()
+
+    assert app.return_value is None
+
+
+@pytest.mark.asyncio
+async def test_qwen_tui_profile_editor_and_guard_launch_confirmation(tmp_path: Path) -> None:
+    pytest.importorskip("textual")
+    import colab_config
+    import qwen_tui
+    from textual.widgets import Select
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "COLAB_PROFILE=pro-l4-24gb\n"
+        "COLAB_API_KEY=qwen4_tui_profile_secret_123456\n",
+        encoding="utf-8",
+    )
+
+    app = qwen_tui.QwenTuiApp(env_path=env_file)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert isinstance(app.screen, qwen_tui.EditorScreen)
+        app.screen.query_one("#ed-profile", Select).value = "pro-a100-40gb"
+        await pilot.pause()
+        assert app.screen.query_one("#ed-gpu", Select).value == "A100-40GB"
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+
+        assert app.cfg.profile == "pro-a100-40gb"
+        assert app.cfg.gpu == "A100"
+        assert app.cfg.quant == "UD-Q6_K_XL"
+
+        await pilot.press("g")
+        await pilot.pause()
+        assert app.guard_enabled is False
+        assert colab_config.load_env_file(env_file)["COLAB_GUARD_ENABLED"] == "0"
+
+        await pilot.press("u")
+        await pilot.pause()
+        assert isinstance(app.screen, qwen_tui.ConfirmScreen)
+        await pilot.press("n")
+        await pilot.pause()
+        assert app.return_value is None
+
+        await pilot.press("u")
+        await pilot.pause()
+        await pilot.press("y")
+        await pilot.pause()
+
+    assert app.return_value == "launch"
+    assert app.launch_guard is False
+
+
+@pytest.mark.asyncio
+async def test_qwen_tui_help_and_down_confirmation(tmp_path: Path) -> None:
+    pytest.importorskip("textual")
+    import qwen_tui
+
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "COLAB_PROFILE=pro-l4-24gb\n"
+        "COLAB_API_KEY=qwen4_tui_help_secret_123456\n",
+        encoding="utf-8",
+    )
+
+    app = qwen_tui.QwenTuiApp(env_path=env_file)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause()
+        await pilot.press("question_mark")
+        await pilot.pause()
+        assert isinstance(app.screen, qwen_tui.HelpScreen)
+        await pilot.press("escape")
+        await pilot.pause()
+        assert type(app.screen).__name__ == "Screen"
+
+        await pilot.press("d")
+        await pilot.pause()
+        assert isinstance(app.screen, qwen_tui.ConfirmScreen)
+        await pilot.press("y")
+        await pilot.pause()
+
+    assert app.return_value == "stop"

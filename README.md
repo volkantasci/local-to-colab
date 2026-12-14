@@ -56,8 +56,8 @@ Automated Audit Bundle (`audit_logs/<run_id>/` + `audit_logs/INDEX.md`)
 
 ## Key Capabilities
 
-- **Interactive Terminal UI (`qwen4-worker tui`):** Real-time VRAM & speed estimator, OOM/RAM launch guard, 1-click Auto-Fix (`Ctrl+F`), live hot-reload (`Ctrl+A`), a **Host Guard** switch (Ctrl+U launches `up --guard`), and full lifecycle controls — Launch (`Ctrl+U`), Reconnect Tunnel (`Ctrl+T`), and Stop Colab & Worker (`Ctrl+X`).
-- **Zero-Downtime Live Hot-Reload:** Update `idle_timeout_minutes` or `reasoning_effort` while Qwen 4 is already running via TUI (`Ctrl+A` / `Ctrl+S`) or CLI (`qwen4-worker config set idle=45 reasoning=high` / `qwen4-worker config apply`) without restarting the LLM or losing VRAM state.
+- **Keyboard-first Terminal UI (`qwen4-worker tui`):** nmtui/lazygit-inspired section list, `j/k` navigation, modal editors, `s/a/u/d/g/r/f/?/q` actions, dynamic footer hints, VRAM/OOM guard, Host Guard toggle, and live apply. `--classic` keeps the previous mouse-heavy UI.
+- **Zero-Downtime Live Hot-Reload:** Update `idle_timeout_minutes` or `reasoning_effort` while Qwen 4 is already running via TUI (`a` apply / `s` save; `--classic` keeps `Ctrl+A`/`Ctrl+S`) or CLI (`qwen4-worker config set idle=45 reasoning=high` / `qwen4-worker config apply`) without restarting the LLM or losing VRAM state.
 - **Cost & Session Safety:** Host-side `qwen4-worker guard` sends a 10-minute Colab kernel heartbeat (prevents the platform's ~28-min idle reclaim) and runs a real `colab stop` when `COLAB_IDLE_TIMEOUT_MINUTES` is reached. Also includes automatic `google.colab.runtime.unassign()` in the Colab notebook, `qwen4-worker down`, and lightweight tunnel recovery (`qwen4-worker reconnect`).
 - **Deterministic Audit Gate:** Enforces the Strict English Rule, tracks live NDJSON transcripts (`qwen4-worker watch --all`) with a stall guard, supports strict `--read-only` review runs, parses test totals across `pytest`, `node:test`, `cargo test`, `jest`, `vitest`, and `go test`, prevents test-suite shrinking, persists full untruncated `final_response.md`, and scores runs via `docs/RUBRIC.md` (`qwen4-worker score <run_id>`).
 - **Parallel Multi-Worker Execution:** Fan out independent tasks into isolated git worktrees (`qwen4-worker parallel --spec ... --worktrees`) and merge verified branches cleanly (`qwen4-worker merge <branch> --delete`).
@@ -137,7 +137,7 @@ qwen4-worker watch --list         # list active runs only
 
 | Command | Description |
 | :--- | :--- |
-| `qwen4-worker tui` | Open the interactive Textual Studio (VRAM guard, live apply, launch/reconnect/stop) |
+| `qwen4-worker tui [--classic]` | Keyboard-first Studio: `j/k`, `Enter` edit, `s` save, `a` apply, `u` launch, `d` down, `g` guard, `?` help (`--classic` = old UI) |
 | `qwen4-worker up [--here] [FLAGS]` | Provision Colab GPU, boot Qwen 4, sync `.env`, and start Podman worker |
 | `qwen4-worker attach [DIR]` | Mount any host project directory at `/workspace` (~1s, keeps Colab running) |
 | `qwen4-worker config [show\|set\|reset\|apply]` | Inspect, update, reset, or hot-reload live settings without restarting Colab |
@@ -198,7 +198,8 @@ Google Colab may reclaim an idle CLI runtime after **~28 minutes** without runti
 │   ├── merge_worktree.py         # Safe `qwen4/*` worktree branch merger
 │   ├── colab_remote.py           # Colab lifecycle automation (up / down / status / logs / reconnect / config)
 │   ├── colab_config.py           # Layered config resolver, VRAM/speed estimator & live hot-reload client
-│   ├── colab_tui.py              # Interactive Textual Terminal UI (Qwen 4 Colab Studio)
+│   ├── qwen_tui.py               # Keyboard-first nmtui/lazygit-style Studio
+│   ├── colab_tui.py              # Legacy mouse-heavy Studio (--classic)
 │   ├── watch.py                  # Live NDJSON transcript viewer
 │   ├── score.py                  # Deterministic rubric validator & evaluation generator
 │   ├── index_runs.py             # Cumulative `audit_logs/INDEX.md` builder

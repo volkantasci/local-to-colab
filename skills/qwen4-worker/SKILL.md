@@ -29,7 +29,7 @@ qwen4-worker up --here
 #    qwen4-worker up --here --profile pro-l4-24gb --ctx-size 98304 --reasoning high
 #    Transient HTTP 503 GPU capacity errors automatically retry with bounded backoff (--provision-retries 5 --provision-wait 20).
 #    Interactive Terminal UI / config inspection:
-#    qwen4-worker tui             # interactive Textual TUI
+#    qwen4-worker tui             # keyboard-first TUI (j/k, Enter, s/a/u/d/g/?/q; --classic for old UI)
 #    qwen4-worker config show     # inspect effective config + VRAM estimate
 ```
 

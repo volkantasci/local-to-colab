@@ -115,12 +115,12 @@ cmd_up() {
 
 cmd_config() {
   if [ "$#" -eq 0 ]; then
-    exec "${PY}" "${ORCH_DIR}/scripts/colab_tui.py" --env-file "${ENV_FILE}"
+    exec "${PY}" "${ORCH_DIR}/scripts/qwen_tui.py" --env-file "${ENV_FILE}"
   fi
   case "$1" in
     tui|ui)
       shift
-      exec "${PY}" "${ORCH_DIR}/scripts/colab_tui.py" --env-file "${ENV_FILE}" "$@"
+      exec "${PY}" "${ORCH_DIR}/scripts/qwen_tui.py" --env-file "${ENV_FILE}" "$@"
       ;;
     show|set|reset|apply|-h|--help)
       exec "${PY}" "${ORCH_DIR}/scripts/colab_remote.py" --env-file "${ENV_FILE}" config "$@"
@@ -276,8 +276,8 @@ Commands (run from ANY project directory):
   up [--here] [FLAGS...]  Boot Colab Qwen 4 with CLI overrides (--profile, --gpu, --quant, --ctx-size,
                           --parallel, --reasoning, --no-mtp, --lazy-mode, --cache-kv, --save, --dry-run,
                           --guard to auto-start the host-side keepalive/idle-stop daemon)
-  config [show|set|reset|apply] Open TUI (no args) or show/set/reset/live-apply .env config
-  tui                     Open interactive Terminal UI configurator directly
+  config [show|set|reset|apply] Open keyboard-first TUI (no args) or show/set/reset/live-apply .env config
+  tui [--classic]         Open keyboard-first Terminal UI (--classic for the legacy mouse UI)
   guard [--daemon|--stop|--status|--once]
                           Host-side keepalive + real idle stop (10-min Colab kernel heartbeat;
                           stops the GPU when COLAB_IDLE_TIMEOUT_MINUTES is reached)
@@ -317,7 +317,7 @@ case "${subcmd}" in
   attach)          cmd_attach "$@" ;;
   up)              cmd_up "$@" ;;
   config)          cmd_config "$@" ;;
-  tui|ui)          exec "${PY}" "${ORCH_DIR}/scripts/colab_tui.py" --env-file "${ENV_FILE}" "$@" ;;
+  tui|ui)          exec "${PY}" "${ORCH_DIR}/scripts/qwen_tui.py" --env-file "${ENV_FILE}" "$@" ;;
   guard)           exec "${PY}" "${ORCH_DIR}/scripts/colab_remote.py" --env-file "${ENV_FILE}" guard "$@" ;;
   down)            cmd_down "$@" ;;
   reconnect)       cmd_reconnect "$@" ;;
