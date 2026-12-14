@@ -168,11 +168,29 @@ cmd_logs() {
 cmd_dispatch() {
   local auto_attach=0
   local has_workdir=0
+  local has_workspace=0
+  local ws_name=""
   local pass_args=()
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --auto-attach)
         auto_attach=1
+        shift
+        ;;
+      --workspace)
+        if [ -z "${2:-}" ]; then
+          echo "[qwen4-worker] ERROR: --workspace requires a name." >&2
+          exit 2
+        fi
+        has_workspace=1
+        ws_name="$2"
+        pass_args+=("--workspace" "$2")
+        shift 2
+        ;;
+      --workspace=*)
+        has_workspace=1
+        ws_name="${1#*=}"
+        pass_args+=("$1")
         shift
         ;;
       --workdir|--workdir=*)
@@ -187,12 +205,39 @@ cmd_dispatch() {
     esac
   done
 
-  local cwd_abs ws_abs
+  if [ "${auto_attach}" -eq 1 ] && [ "${has_workspace}" -eq 1 ]; then
+    echo "[qwen4-worker] ERROR: --auto-attach and --workspace are mutually exclusive." >&2
+    exit 2
+  fi
+
+  local cwd_abs ws_abs rel_subdir=""
   cwd_abs="$(pwd -P)"
+
+  if [ "${has_workspace}" -eq 1 ]; then
+    local resolved ws_path ws_container
+    resolved="$("${PY}" "${ORCH_DIR}/scripts/workspace_cli.py" resolve "${ws_name}" 2>/dev/null)" || true
+    if [ -z "${resolved}" ]; then
+      echo "[qwen4-worker] ERROR: Unknown workspace '${ws_name}'." >&2
+      echo "[qwen4-worker] Add it with: qwen4-worker workspace add ${ws_name} /path/to/project" >&2
+      exit 2
+    fi
+    IFS=$'\t' read -r ws_path ws_container <<< "${resolved}"
+    if [[ "${cwd_abs}" == "${ws_path}" || "${cwd_abs}" == "${ws_path}/"* ]]; then
+      if [ "${cwd_abs}" = "${ws_path}" ]; then
+        rel_subdir="."
+      else
+        rel_subdir="${cwd_abs#"${ws_path}/"}"
+      fi
+    fi
+    if [ "${has_workdir}" -eq 0 ] && [ -n "${rel_subdir}" ]; then
+      pass_args=("--workdir" "${rel_subdir}" "${pass_args[@]}")
+    fi
+    exec "${PY}" "${ORCH_DIR}/scripts/dispatch.py" --env-file "${ENV_FILE}" "${pass_args[@]}"
+  fi
+
   ws_abs="$(get_env_val WORKSPACE_DIR)"
 
   # Check if current directory is inside mounted WORKSPACE_DIR
-  local rel_subdir=""
   if [ -n "${ws_abs}" ] && [[ "${cwd_abs}" == "${ws_abs}" || "${cwd_abs}" == "${ws_abs}/"* ]]; then
     if [ "${cwd_abs}" = "${ws_abs}" ]; then
       rel_subdir="."
@@ -225,6 +270,11 @@ cmd_dispatch() {
 
   exec "${PY}" "${ORCH_DIR}/scripts/dispatch.py" --env-file "${ENV_FILE}" "${pass_args[@]}"
 }
+
+cmd_workspace() {
+  exec "${PY}" "${ORCH_DIR}/scripts/workspace_cli.py" "$@"
+}
+
 
 cmd_parallel() {
   exec "${PY}" "${ORCH_DIR}/scripts/parallel_dispatch.py" --env-file "${ENV_FILE}" "$@"
@@ -272,7 +322,9 @@ qwen4-worker — Global CLI for Local-to-Colab Qwen 4 Supervisor-Worker Orchestr
 Usage: qwen4-worker <command> [args...]
 
 Commands (run from ANY project directory):
-  attach [DIR]            Mount DIR (default: .) into Podman /workspace (~1s, keeps Colab running)
+  attach [DIR]            Mount DIR (default: .) into the default Podman /workspace (~1s; restarts only that container)
+  workspace add|list|remove|resolve
+                          Register independent workdirs; each gets its own container + mount
   up [--here] [FLAGS...]  Boot Colab Qwen 4 with CLI overrides (--profile, --gpu, --quant, --ctx-size,
                           --parallel, --reasoning, --no-mtp, --lazy-mode, --cache-kv, --save, --dry-run,
                           --guard to auto-start the host-side keepalive/idle-stop daemon)
@@ -296,10 +348,10 @@ Commands (run from ANY project directory):
   ps                      List currently running worker tasks inside the Podman container
   shell                   Open interactive bash shell inside Podman worker at /workspace
   smoke-test              Run Phase 4 auth, SSE streaming & tool-calling smoke tests
-  dispatch [args...]      Dispatch a strict-English work order (--auto-attach, --test-cmd,
-                          --test-on-host, --host-test-cmd, --sandbox-mode container|bwrap)
+  dispatch [args...]      Dispatch a strict-English work order (--workspace NAME, --auto-attach,
+                          --test-cmd, --test-on-host, --host-test-cmd, --sandbox-mode container|bwrap)
   parallel [args...]      Run multiple English work orders concurrently (--spec, --worktrees,
-                          --test-on-host, --sandbox-mode container|bwrap)
+                          --workspace NAME, --test-on-host, --sandbox-mode container|bwrap)
   clean-worktrees [DIR]   Remove temporary .qwen4-worktrees/ created by parallel mode
   merge [BRANCH] [--list] [--no-ff] [--squash] [--delete] [--dry-run] [--repo-dir DIR]
                           Safely merge a qwen4/* worker branch into the current branch.
@@ -315,6 +367,7 @@ shift || true
 
 case "${subcmd}" in
   attach)          cmd_attach "$@" ;;
+  workspace)       cmd_workspace "$@" ;;
   up)              cmd_up "$@" ;;
   config)          cmd_config "$@" ;;
   tui|ui)          exec "${PY}" "${ORCH_DIR}/scripts/qwen_tui.py" --env-file "${ENV_FILE}" "$@" ;;

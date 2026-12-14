@@ -60,7 +60,7 @@ Automated Audit Bundle (`audit_logs/<run_id>/` + `audit_logs/INDEX.md`)
 - **Zero-Downtime Live Hot-Reload:** Update `idle_timeout_minutes` or `reasoning_effort` while Qwen 4 is already running via TUI (`a` apply / `s` save; `--classic` keeps `Ctrl+A`/`Ctrl+S`) or CLI (`qwen4-worker config set idle=45 reasoning=high` / `qwen4-worker config apply`) without restarting the LLM or losing VRAM state. `reasoning_effort=low/high/xhigh` is injected per request via `chat_template_kwargs`, so it changes actual model behavior immediately; `off` relies on thinking-block removal because the Qwen4 template rejects `reasoning_effort=off`.
 - **Cost & Session Safety:** Host-side `qwen4-worker guard` sends a 10-minute Colab kernel heartbeat (prevents the platform's ~28-min idle reclaim) and runs a real `colab stop` when `COLAB_IDLE_TIMEOUT_MINUTES` is reached. Also includes automatic `google.colab.runtime.unassign()` in the Colab notebook, `qwen4-worker down`, and lightweight tunnel recovery (`qwen4-worker reconnect`).
 - **Deterministic Audit Gate:** Enforces the Strict English Rule, tracks live NDJSON transcripts (`qwen4-worker watch --all`) with a stall guard, supports strict `--read-only` review runs, parses test totals across `pytest`, `node:test`, `cargo test`, `jest`, `vitest`, and `go test`, prevents test-suite shrinking, persists full untruncated `final_response.md`, and scores runs via `docs/RUBRIC.md` (`qwen4-worker score <run_id>`).
-- **Parallel Multi-Worker Execution:** Fan out independent tasks into isolated git worktrees (`qwen4-worker parallel --spec ... --worktrees`) and merge verified branches cleanly (`qwen4-worker merge <branch> --delete`).
+- **Parallel Multi-Worker Execution:** Fan out independent tasks into isolated git worktrees (`qwen4-worker parallel --spec ... --worktrees`), or run **independent workdirs/worktrees in separate per-workspace containers** (`qwen4-worker workspace add ...` + `dispatch --workspace ...`), and merge verified branches cleanly (`qwen4-worker merge <branch> --delete`).
 
 ---
 
@@ -139,19 +139,40 @@ qwen4-worker watch --list         # list active runs only
 | :--- | :--- |
 | `qwen4-worker tui [--classic]` | Keyboard-first Studio: `j/k`, `Enter` edit, `s` save, `a` apply, `u` launch, `d` down, `g` guard, `?` help (`--classic` = old UI) |
 | `qwen4-worker up [--here] [FLAGS]` | Provision Colab GPU, boot Qwen 4, sync `.env`, and start Podman worker |
-| `qwen4-worker attach [DIR]` | Mount any host project directory at `/workspace` (~1s, keeps Colab running) |
+| `qwen4-worker workspace add\|list\|remove\|resolve` | Register independent workdirs; each gets its own `qwen4-claude-worker-<slug>` container and single mount |
+| `qwen4-worker attach [DIR]` | Mount DIR into the **default** container (`/workspace`); restarts only that container |
 | `qwen4-worker config [show\|set\|reset\|apply]` | Inspect, update, reset, or hot-reload live settings without restarting Colab |
 | `qwen4-worker reconnect [--dry-run]` | Refresh a dropped Cloudflare tunnel without restarting the LLM backend |
 | `qwen4-worker guard [--daemon\|--stop\|--status\|--once]` | Host-side keepalive + real idle GPU stop (10-min Colab kernel heartbeat; `COLAB_IDLE_TIMEOUT_MINUTES`) |
 | `qwen4-worker down` | Stop the guard daemon and release the remote Colab GPU VM (stops compute billing) |
 | `qwen4-worker status` / `health` | Inspect attached workspace, Colab sessions, guard state, last termination reason, Podman worker, and `/health` |
-| `qwen4-worker dispatch [ARGS]` | Dispatch a strict-English work order (`--read-only`, `--auto-attach`, `--revision-of`) |
-| `qwen4-worker parallel --spec FILE [--worktrees]` | Run multiple independent work orders concurrently in isolated git worktrees |
+| `qwen4-worker dispatch [ARGS]` | Dispatch a strict-English work order (`--workspace NAME`, `--read-only`, `--auto-attach`, `--revision-of`) |
+| `qwen4-worker parallel --spec FILE [--worktrees] [--workspace NAME]` | Run multiple independent work orders concurrently; per-task `workspace:` is supported |
 | `qwen4-worker merge [BRANCH] [--delete]` | Safely list or merge `qwen4/*` worktree branches with clean conflict abort |
 | `qwen4-worker watch [--all] [--run ID] [--multi\|--runs IDS] [--list] [--color]` | Colorful live transcript: single run, all concurrent parallel agents (`--multi`), or explicit runs (read-only) |
 | `qwen4-worker score <run_id>` / `index` | Validate rubric `score.json` → `evaluation.md` and rebuild `audit_logs/INDEX.md` |
 | `qwen4-worker prune [--keep 20] [--dry-run]` | Prune old audit run directories while preserving & rebuilding `INDEX.md` |
 | `qwen4-worker smoke-test` | Verify 401 auth rejection, SSE streaming, and Claude Code tool calling |
+
+### Independent workdirs / worktrees
+
+The default worker has one `/workspace` mount. For concurrent independent projects, register
+each directory and dispatch with `--workspace`; each gets its own container and mount:
+
+```bash
+qwen4-worker workspace add complete /home/volkan/Projects/dev/VOSLO/complete
+qwen4-worker workspace add worktree-a /home/volkan/worktrees/project-a
+qwen4-worker workspace list
+
+qwen4-worker dispatch --workspace complete --task-name "..." --task "..."
+qwen4-worker parallel --spec batch.yaml --workspace worktree-a --max-workers 2
+```
+
+Do not use `attach` to switch a container while another agent is working: attach restarts
+the default container. Per-workspace containers are independent and are started on demand.
+The shared Colab endpoint still bounds concurrency to its `parallel` slots; use `watch --multi`
+to follow all active runs. Remove a finished workspace with
+`qwen4-worker workspace remove NAME --stop`.
 
 ### Colab session lifetime & keepalive
 
@@ -200,6 +221,8 @@ Google Colab may reclaim an idle CLI runtime after **~28 minutes** without runti
 │   ├── colab_config.py           # Layered config resolver, VRAM/speed estimator & live hot-reload client
 │   ├── qwen_tui.py               # Keyboard-first nmtui/lazygit-style Studio
 │   ├── colab_tui.py              # Legacy mouse-heavy Studio (--classic)
+│   ├── workspaces.py             # Per-workdir registry (independent containers)
+│   ├── workspace_cli.py          # `qwen4-worker workspace` add/list/remove/resolve
 │   ├── watch.py                  # Live NDJSON transcript viewer
 │   ├── score.py                  # Deterministic rubric validator & evaluation generator
 │   ├── index_runs.py             # Cumulative `audit_logs/INDEX.md` builder

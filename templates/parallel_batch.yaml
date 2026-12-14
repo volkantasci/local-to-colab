@@ -1,6 +1,7 @@
 # Example batch specification for `qwen4-worker parallel --spec templates/parallel_batch.yaml --max-workers 2`
 # Every `task` entry MUST obey the Strict English Rule.
 # Optional per-task keys:
+#   workspace: agent-a                     # register with `qwen4-worker workspace add`; own container/mount
 #   host_test_cmd: ".venv/bin/pytest -q"   # run verification on host instead of container (for host-symlinked .venv)
 #   test_on_host: true                     # run `test_cmd` on host (or pass `--test-on-host` to `qwen4-worker parallel`)
 #   sandbox_mode: container | bwrap        # override Claude sandbox mode (default: container)

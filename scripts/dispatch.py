@@ -46,6 +46,7 @@ ACTIVE_RUN_FILE = AUDIT_ROOT / ".active_run.json"
 
 sys.path.insert(0, str(SCRIPT_DIR))
 import index_runs  # noqa: E402
+import workspaces  # noqa: E402
 
 FORBIDDEN_PATH_PATTERNS = (
     re.compile(r"(^|/)\.env($|\.(?!example$))"),
@@ -698,6 +699,7 @@ def main() -> int:
     parser.add_argument("--mode", choices=("code", "review"), default="code", help="Task mode: 'code' or strict read-only 'review'")
     parser.add_argument("--read-only", action="store_true", help="Shortcut for --mode review (fails hygiene check if repo changes)")
     parser.add_argument("--workdir", default=".", help="Subdirectory relative to /workspace inside container (default: .)")
+    parser.add_argument("--workspace", default="", help="Named workspace from `qwen4-worker workspace` (own container + mount)")
     parser.add_argument("--test-cmd", default="", help="Shell command run after worker finishes (in container by default; add --test-on-host to run on host)")
     parser.add_argument("--test-on-host", action="store_true", help="Run --test-cmd on the host in <WORKSPACE_DIR>/<workdir> (uses host .venv/binaries instead of container)")
     parser.add_argument("--host-test-cmd", default="", help="Shell command run directly on the host in <WORKSPACE_DIR>/<workdir> (shortcut for --test-cmd + --test-on-host)")
@@ -742,7 +744,17 @@ def main() -> int:
     model = args.model or cfg("COLAB_SERVED_MODEL", "qwen4-35b-a3b")
     profile = cfg("COLAB_PROFILE", "pro-l4-24gb")
     task_mode = "review" if args.read_only else args.mode
-    workspace_dir = Path(cfg("WORKSPACE_DIR", str(ROOT_DIR))).resolve()
+    workspace_name = (args.workspace or "").strip()
+    if workspace_name:
+        try:
+            workspace_entry = workspaces.resolve(workspace_name)
+        except (KeyError, ValueError) as exc:
+            print(f"[dispatch][ERROR] {exc}", file=sys.stderr)
+            return 2
+        container_name = workspace_entry["container"]
+        workspace_dir = Path(workspace_entry["path"]).resolve()
+    else:
+        workspace_dir = Path(cfg("WORKSPACE_DIR", str(ROOT_DIR))).resolve()
     timeout_s = args.timeout if args.timeout is not None else int(cfg("WORKER_TIMEOUT_SECONDS", "1800"))
     stall_minutes = (
         args.stall_minutes
@@ -788,15 +800,37 @@ def main() -> int:
             print("[dispatch][ERROR] COLAB_API_KEY is not configured in .env.", file=sys.stderr)
             return 1
 
-        # Verify persistent Podman worker is running
+        # Verify the persistent Podman worker is running. For a named workspace,
+        # start only that workspace's dedicated container; never touch the default one.
         ps = subprocess.run(["podman", "ps", "--format", "{{.Names}}"], text=True, capture_output=True)
         if container_name not in ps.stdout.splitlines():
-            print(
-                f"[dispatch][ERROR] Worker container '{container_name}' is not running. "
-                "Start it with: ./scripts/worker.sh up",
-                file=sys.stderr,
-            )
-            return 1
+            if workspace_name:
+                print(
+                    f"[dispatch] Starting workspace '{workspace_name}' container "
+                    f"'{container_name}' (mount={workspace_dir}) ..."
+                )
+                env = os.environ.copy()
+                env["WORKSPACE_DIR"] = str(workspace_dir)
+                env["WORKER_CONTAINER_NAME"] = container_name
+                env["ENV_FILE"] = str(args.env_file)
+                start = subprocess.run(
+                    [str(ROOT_DIR / "scripts" / "worker.sh"), "up"],
+                    env=env,
+                    text=True,
+                )
+                if start.returncode != 0:
+                    print(
+                        f"[dispatch][ERROR] Could not start workspace container '{container_name}'.",
+                        file=sys.stderr,
+                    )
+                    return 1
+            else:
+                print(
+                    f"[dispatch][ERROR] Worker container '{container_name}' is not running. "
+                    "Start it with: ./scripts/worker.sh up",
+                    file=sys.stderr,
+                )
+                return 1
 
     slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", args.task_name).strip("-").lower() or "task"
     run_id = f"{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{slug}_{secrets.token_hex(2)}"
@@ -882,6 +916,8 @@ def main() -> int:
     print(f"[dispatch] Run ID     : {run_id}")
     print(f"[dispatch] Mode       : {task_mode} | Workspace: {workspace_dir}")
     print(f"[dispatch] Container  : {container_name} (workdir={container_workdir}, sandbox={sandbox_mode})")
+    if workspace_name:
+        print(f"[dispatch] Workspace  : {workspace_name} ({workspace_dir})")
     print(f"[dispatch] Endpoint   : {base_url} (model={model}, profile={profile})")
     print(f"[dispatch] Live watch : qwen4-worker watch --run {run_id} --all")
     print(f"[dispatch] Dispatching English work order ({len(work_order)} chars) ...")
@@ -912,6 +948,7 @@ def main() -> int:
                 {
                     "run_id": run_id,
                     "task_name": args.task_name,
+                    "workspace": workspace_name,
                     "mode": task_mode,
                     "pid": os.getpid(),
                     "transcript": str(transcript_path),
@@ -1161,6 +1198,8 @@ def main() -> int:
         "model": model,
         "container_name": container_name,
         "container_workdir": container_workdir,
+        "workspace": workspace_name,
+        "workspace_dir": str(workspace_dir),
         "sandbox_mode": sandbox_mode,
         "revision_of": args.revision_of or None,
         "changed_files": changed_files,

@@ -2056,3 +2056,98 @@ def test_auth_proxy_injects_live_reasoning_effort_per_request(monkeypatch: pytes
     off_out = auth_compat_proxy._normalize_anthropic_payload(off_payload)
     assert "thinking" not in off_out
     assert "reasoning_effort" not in off_out["chat_template_kwargs"]
+
+
+def test_workspace_registry_isolated_containers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import workspaces
+
+    registry = tmp_path / "workspaces.json"
+    monkeypatch.setenv("QWEN4_WORKSPACES_FILE", str(registry))
+    alpha = tmp_path / "alpha"
+    beta = tmp_path / "beta"
+    alpha.mkdir()
+    beta.mkdir()
+
+    a = workspaces.add("alpha", alpha)
+    b = workspaces.add("beta", beta)
+    assert a["container"] == "qwen4-claude-worker-alpha"
+    assert b["container"] == "qwen4-claude-worker-beta"
+    assert a["container"] != b["container"]
+
+    assert workspaces.resolve("alpha")["path"] == str(alpha.resolve())
+    rows = {row["name"]: row for row in workspaces.list_entries()}
+    assert rows["alpha"]["container"] == "qwen4-claude-worker-alpha"
+    assert rows["beta"]["path"] == str(beta.resolve())
+
+    removed = workspaces.remove("alpha")
+    assert removed and removed["name"] == "alpha"
+    with pytest.raises(KeyError, match="Unknown workspace"):
+        workspaces.resolve("alpha")
+
+
+def test_dispatch_workspace_dry_run_targets_dedicated_container(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import subprocess
+    import sys
+
+    import workspaces
+
+    registry = tmp_path / "workspaces.json"
+    workspace = tmp_path / "alpha"
+    workspace.mkdir()
+    monkeypatch.setenv("QWEN4_WORKSPACES_FILE", str(registry))
+    workspaces.add("alpha", workspace)
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("COLAB_PROFILE=pro-l4-24gb\n", encoding="utf-8")
+    env = os.environ.copy()
+    env["QWEN4_WORKSPACES_FILE"] = str(registry)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "scripts" / "dispatch.py"),
+            "--env-file",
+            str(env_file),
+            "--workspace",
+            "alpha",
+            "--task-name",
+            "ws-smoke",
+            "--dry-run",
+            "--task",
+            "Create sandbox/ws_smoke.py with a hello function and add a pytest test.",
+        ],
+        text=True,
+        capture_output=True,
+        env=env,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "qwen4-claude-worker-alpha" in proc.stdout
+    assert "workspace" in proc.stdout.lower()
+
+
+def test_parallel_dispatch_forwards_workspace_to_single_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import types
+
+    import parallel_dispatch
+
+    captured: dict[str, object] = {}
+
+    def _fake_run(cmd, **_kw):
+        captured["cmd"] = cmd
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(parallel_dispatch.subprocess, "run", _fake_run)
+    result = parallel_dispatch.run_single_task(
+        "python",
+        tmp_path / ".env",
+        {"task_name": "ws-smoke", "task": "Do a scoped task."},
+        ".",
+        True,
+        workspace="alpha",
+    )
+    assert result["workspace"] == "alpha"
+    assert "--workspace" in captured["cmd"]
+    assert "alpha" in captured["cmd"]

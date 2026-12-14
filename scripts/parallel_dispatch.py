@@ -34,6 +34,7 @@ AUDIT_ROOT = ROOT_DIR / "audit_logs"
 
 sys.path.insert(0, str(SCRIPT_DIR))
 import dispatch  # noqa: E402
+import workspaces  # noqa: E402
 
 
 def load_batch_spec(spec_path: Path) -> list[dict[str, Any]]:
@@ -83,6 +84,7 @@ def run_single_task(
     dry_run: bool,
     test_on_host: bool = False,
     sandbox_mode: str | None = None,
+    workspace: str = "",
 ) -> dict[str, Any]:
     task_name = str(item.get("task_name") or "worker-task")
     cmd = [
@@ -95,6 +97,8 @@ def run_single_task(
         "--workdir",
         effective_workdir,
     ]
+    if workspace:
+        cmd.extend(["--workspace", workspace])
     if item.get("host_test_cmd"):
         cmd.extend(["--host-test-cmd", str(item["host_test_cmd"])])
     elif item.get("test_cmd"):
@@ -132,6 +136,7 @@ def run_single_task(
     return {
         "task_name": task_name,
         "workdir": effective_workdir,
+        "workspace": workspace,
         "branch": item.get("_branch", ""),
         "exit_code": proc.returncode,
         "latency_seconds": elapsed,
@@ -148,6 +153,7 @@ def main() -> int:
     parser.add_argument("--spec", type=Path, required=True, help="YAML/JSON file describing parallel tasks")
     parser.add_argument("--max-workers", type=int, default=2, help="Max concurrent workers (match Colab parallel slots; default: 2)")
     parser.add_argument("--worktrees", action="store_true", help="Isolate each parallel worker in its own git worktree branch")
+    parser.add_argument("--workspace", default="", help="Named workspace (own container/mount) for tasks without a per-task workspace")
     parser.add_argument("--test-on-host", action="store_true", help="Run task test_cmd commands on the host (uses project host .venv instead of container)")
     parser.add_argument("--sandbox-mode", choices=("container", "bwrap"), default=None, help="Override Claude sandbox mode for all tasks in the batch")
     parser.add_argument("--env-file", type=Path, default=ROOT_DIR / ".env")
@@ -155,7 +161,16 @@ def main() -> int:
     args = parser.parse_args()
 
     file_env = dispatch.load_env_file(args.env_file)
-    workspace_dir = Path(os.environ.get("WORKSPACE_DIR", file_env.get("WORKSPACE_DIR", str(ROOT_DIR)))).resolve()
+    global_workspace = (args.workspace or "").strip()
+    if global_workspace:
+        try:
+            workspace_entry = workspaces.resolve(global_workspace)
+        except (KeyError, ValueError) as exc:
+            print(f"[parallel][ERROR] {exc}", file=sys.stderr)
+            return 2
+        workspace_dir = Path(workspace_entry["path"]).resolve()
+    else:
+        workspace_dir = Path(os.environ.get("WORKSPACE_DIR", file_env.get("WORKSPACE_DIR", str(ROOT_DIR)))).resolve()
     min_chars = int(os.environ.get("DISPATCH_MIN_PROMPT_CHARS", file_env.get("DISPATCH_MIN_PROMPT_CHARS", "24")))
 
     tasks = load_batch_spec(args.spec)
@@ -179,7 +194,16 @@ def main() -> int:
     print("[parallel] All work orders passed Strict English validation.")
 
     batch_id = f"{dt.datetime.now(dt.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{secrets.token_hex(2)}"
-    work_items: list[tuple[dict[str, Any], str]] = []
+    work_items: list[tuple[dict[str, Any], str, str]] = []
+
+    task_workspaces = [str(item.get("workspace") or "").strip() for item in tasks]
+    if args.worktrees:
+        incompatible = [w for w in task_workspaces if w and w != global_workspace]
+        if incompatible:
+            raise SystemExit(
+                "ERROR: per-task 'workspace' with --worktrees is not supported; "
+                "use one workspace for the whole batch or run separate batches."
+            )
 
     if args.worktrees and not args.dry_run:
         git_check = subprocess.run(
@@ -203,7 +227,8 @@ def main() -> int:
             eff_workdir = rel_wt.as_posix() if sub_workdir in ("", ".") else f"{rel_wt.as_posix()}/{sub_workdir}"
         else:
             eff_workdir = sub_workdir or "."
-        work_items.append((item, eff_workdir))
+        eff_workspace = str(item.get("workspace") or global_workspace).strip()
+        work_items.append((item, eff_workdir, eff_workspace))
 
     python_bin = str(ROOT_DIR / ".venv" / "bin" / "python")
     if not Path(python_bin).exists():
@@ -226,8 +251,9 @@ def main() -> int:
                 args.dry_run,
                 args.test_on_host,
                 args.sandbox_mode,
+                eff_ws,
             )
-            for item, eff_wd in work_items
+            for item, eff_wd, eff_ws in work_items
         ]
         for fut in concurrent.futures.as_completed(futs):
             res = fut.result()
@@ -235,7 +261,8 @@ def main() -> int:
             status_tag = "OK" if res["exit_code"] == 0 else f"ERR({res['exit_code']})"
             print(
                 f"[parallel] Finished '{res['task_name']}' -> {status_tag} "
-                f"({res['latency_seconds']:.2f}s) run_id={res['run_id'] or 'dry-run'}"
+                f"({res['latency_seconds']:.2f}s) run_id={res['run_id'] or 'dry-run'} "
+                f"workspace={res.get('workspace') or 'default'}"
             )
 
     total_s = round(time.monotonic() - t_batch0, 2)

@@ -104,6 +104,54 @@ After auditing and merging worktree branches, clean up with `qwen4-worker clean-
    - **ACCEPT:** Report verified changes and test evidence concisely to the user.
    - **REVISE:** Issue a targeted, unanchored English revision order via `qwen4-worker dispatch --revision-of <run_id> ...`.
 
+## 5c. Independent Workdirs / Worktrees (one container per project)
+
+The default `qwen4-claude-worker` container has a single `/workspace` mount. **Do not use
+`attach` to switch it while another agent is working** — attach restarts that container.
+For concurrent independent projects/worktrees, register each path once; every workspace
+gets its own container and its own single mount:
+
+```bash
+# Register an agent's worktree or project path (absolute path recommended)
+qwen4-worker workspace add agent-a /home/volkan/Projects/dev/project-a
+qwen4-worker workspace add agent-b /home/volkan/worktrees/project-b
+qwen4-worker workspace list
+qwen4-worker workspace resolve agent-a   # path<TAB>container
+
+# Dispatch to that workspace; its container is started on demand if needed
+qwen4-worker dispatch --workspace agent-a \
+  --task-name "implement-feature" \
+  --host-test-cmd ".venv/bin/pytest -q" \
+  --task "C1. ... C2. ... Report real test totals and end with REPORT COMPLETE."
+
+# Parallel batch: global workspace, or per-task `workspace:` in the YAML
+qwen4-worker parallel --spec batch.yaml --workspace agent-a --max-workers 2
+```
+
+```yaml
+tasks:
+  - task_name: feature-a
+    workspace: agent-a          # optional; otherwise global --workspace
+    workdir: .
+    test_cmd: ".venv/bin/pytest -q"
+    task: "Implement ..."
+  - task_name: feature-b
+    workspace: agent-b
+    workdir: .
+    task: "Implement ..."
+```
+
+Rules:
+- `--workspace NAME` resolves `~/.config/qwen4-worker/workspaces.json`; the container is
+  `qwen4-claude-worker-<slug>` and mounts only that workspace path.
+- Never mount a parent directory or `$HOME`; one workspace = one container = one mount.
+- The shared Colab inference endpoint is unchanged. Concurrency is bounded by the Colab
+  profile's `parallel` slots (2 on `pro-a100-40gb`); extra requests queue.
+- Worktrees of the **same** repository can still use `parallel --worktrees` (with a single
+  global workspace). Independent repos/worktrees should use per-task `workspace:` instead.
+- Remove a completed workspace with `qwen4-worker workspace remove NAME --stop`.
+- `qwen4-worker watch --multi --all` shows all concurrent runs; audit logs stay shared.
+
 ## 6. Cost Safety (Colab Compute Units)
 
 Google Colab can reclaim an idle CLI runtime after **~28 minutes** without runtime activity. The CLI records that as `session_terminated` `reason="pruned"`; an explicit stop is `reason="user_requested"`. The in-VM proxy watchdog cannot release the VM.

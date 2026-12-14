@@ -6,12 +6,19 @@ ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 ENV_FILE="${ENV_FILE:-${ROOT_DIR}/.env}"
 
 load_env() {
+  # Explicit caller overrides (per-workspace containers) must survive `.env` sourcing.
+  local _workspace_override="${WORKSPACE_DIR:-}"
+  local _container_override="${WORKER_CONTAINER_NAME:-}"
+  local _image_override="${WORKER_IMAGE_NAME:-}"
   if [ -f "${ENV_FILE}" ]; then
     set -a
     # shellcheck disable=SC1090
     source "${ENV_FILE}"
     set +a
   fi
+  if [ -n "${_workspace_override}" ]; then export WORKSPACE_DIR="${_workspace_override}"; fi
+  if [ -n "${_container_override}" ]; then export WORKER_CONTAINER_NAME="${_container_override}"; fi
+  if [ -n "${_image_override}" ]; then export WORKER_IMAGE_NAME="${_image_override}"; fi
   export COLAB_PROFILE="${COLAB_PROFILE:-pro-l4-24gb}"
   export COLAB_API_BASE_URL="${COLAB_API_BASE_URL:-http://127.0.0.1:8080}"
   export COLAB_API_KEY="${COLAB_API_KEY:-placeholder}"
