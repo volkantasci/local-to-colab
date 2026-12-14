@@ -43,6 +43,8 @@ qwen4-worker up --here
 
 Every prompt, work order, acceptance criterion, and revision order sent to `qwen4-worker dispatch` or `qwen4-worker parallel` **MUST be written in clear, precise, unambiguous English** — even if the user converses with you in another language.
 
+**Language policy:** this SKILL file, its examples, and all CLI-facing documentation are maintained in English. Only the Supervisor's final user-facing summary may be written in the user's language.
+
 Always include:
 1. **Objective** (exact deliverable — avoid anchoring the Worker with assumed answers; ask open verification questions)
 2. **Target Scope & Files** (exact relative paths + out-of-scope boundaries; pass `--read-only` for pure reviews; exclude generated/bulky files such as `.ipynb`, `uv.lock`, `package-lock.json`, `node_modules/`, and binaries)
