@@ -51,6 +51,13 @@ Always include:
 3. **Atomic Checklist (`C1.`, `C2.`, `C3.`) & Specification** (signatures, types, error handling, edge cases)
 4. **Verification & Acceptance Criteria** (exact test command; Worker follows `docs/WORKER_RULES.md`, two-strike stop rule, and ends with `REPORT COMPLETE`)
 
+**Large-file tasks:** instruct the Worker to write long files in chunks (roughly <=150 lines and
+<=6 KB per tool call; `Write` skeleton first, then `Edit`/append sections). Tool-call JSON shares
+the output-token budget with reasoning, so one oversized heredoc can be cut off mid-string and
+fail with `InputValidationError: ... could not be parsed as JSON`. Treat that as a truncated tool
+call, not as a code or test failure. `WORKER_MAX_OUTPUT_TOKENS` defaults to 16384; `high`
+reasoning consumes part of that budget, so chunked writes remain mandatory for large files.
+
 ## 3. Dispatching & Watching Live
 
 ```bash
@@ -81,6 +88,9 @@ qwen4-worker watch --list         # list active runs only
 - **Sandbox policy (`--sandbox-mode` / `WORKER_SANDBOX_MODE`):** Defaults to `container` — rootless Podman (`--userns=keep-id`) is the isolation boundary and explicitly overrides project `.claude/settings.local.json` `sandbox.enabled` / `failIfUnavailable` because the Linux kernel blocks nested `bwrap --proc /proc` inside rootless containers. Pass `--sandbox-mode bwrap` only on runtimes that permit nested `/proc` mounts.
 - `qwen4-worker health` pre-flights container tooling (`python3`, `pytest`, `ruff`, `pyyaml`), sandbox policy, fast Claude CLI startup in `/workspace`, and remote Colab `/health`.
 - Audit bundles (`audit_report.md`, `changes.diff`, `transcript.jsonl`, `test_output.txt`) and the cumulative run table (`audit_logs/INDEX.md`) are saved under `/home/volkan/Projects/dev/local-to-colab/audit_logs/`.
+- **Truncated tool-call symptom:** `InputValidationError: ... could not be parsed as JSON` means Qwen's
+  tool-call JSON was cut off (usually a huge `Bash` heredoc or `Edit` under a tight output budget).
+  Re-dispatch with an explicit chunked-write instruction; do not accept the run as a code failure.
 
 ## 4. Dispatching Multiple Parallel Workers
 

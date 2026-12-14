@@ -2189,6 +2189,7 @@ def test_dispatch_default_is_isolated_auto_workspace(
     env_file.write_text("COLAB_PROFILE=pro-l4-24gb\n", encoding="utf-8")
     env = os.environ.copy()
     env["QWEN4_WORKSPACES_FILE"] = str(registry)
+    env.pop("WORKER_MAX_OUTPUT_TOKENS", None)
     proc = subprocess.run(
         [
             sys.executable,
@@ -2208,6 +2209,9 @@ def test_dispatch_default_is_isolated_auto_workspace(
     )
     assert proc.returncode == 0, proc.stderr
     assert "qwen4-claude-worker-auto-" in proc.stdout
+    assert "CLAUDE_CODE_MAX_OUTPUT_TOKENS=16384" in proc.stdout
+    assert "File writes:" in proc.stdout
+    assert "150 lines" in proc.stdout
 
 
 def test_parallel_default_auto_workspace_dry_run(

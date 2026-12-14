@@ -88,12 +88,17 @@ WORKER_SYSTEM_PROMPT = (
     "3. Context budget: prefer Glob/Grep and targeted line ranges (offset/limit) instead of reading "
     "large generated files verbatim (.ipynb notebooks, uv.lock, package-lock.json, minified bundles). "
     "Read a file before editing it and avoid redundant re-reads.\n"
-    "4. Two-strike stop rule: verify each checklist step (C1, C2, ...) before advancing; if the same "
+    "4. File writes: use the Write tool for new files and Edit for existing files; do not emit giant "
+    "shell heredocs. If a file is longer than ~150 lines, or one tool input would exceed ~6 KB, write "
+    "it in sequential chunks (skeleton first, then append or patch sections) and verify the final "
+    "line count. A truncated tool call is a failed tool call; if that happens, split it into smaller "
+    "chunks instead of repeating it unchanged.\n"
+    "5. Two-strike stop rule: verify each checklist step (C1, C2, ...) before advancing; if the same "
     "check fails twice for the same root cause, stop looping and report BLOCKED with exact output.\n"
-    "5. Honesty: the work order may be wrong — verify claims against real code. Never guess; write "
+    "6. Honesty: the work order may be wrong — verify claims against real code. Never guess; write "
     "'NOT CHECKED: <reason>' or 'NOT DONE: <reason>'. Show real command output & exact test totals.\n"
-    "6. No recursion: never invoke scripts/dispatch.py, scripts/worker.sh, qwen4-worker, or Colab CLI.\n"
-    "7. End your concise English final summary (files changed, checklist status, real test totals, "
+    "7. No recursion: never invoke scripts/dispatch.py, scripts/worker.sh, qwen4-worker, or Colab CLI.\n"
+    "8. End your concise English final summary (files changed, checklist status, real test totals, "
     "caveats) with the exact standalone final line: REPORT COMPLETE"
 )
 
@@ -706,7 +711,7 @@ def main() -> int:
     parser.add_argument("--sandbox-mode", choices=("container", "bwrap"), default=None, help="Claude sandbox policy inside worker: 'container' (default; rootless Podman boundary, disables nested bwrap) or 'bwrap' (honor project bwrap config)")
     parser.add_argument("--timeout", type=int, default=None, help="Hard timeout in seconds (0 = unlimited; default: WORKER_TIMEOUT_SECONDS or 1800)")
     parser.add_argument("--stall-minutes", type=float, default=None, help="Emit STALLED warning after N idle minutes with no transcript growth (0 = disable; default: 10)")
-    parser.add_argument("--max-output-tokens", type=int, default=None, help="Max output tokens per turn (default: WORKER_MAX_OUTPUT_TOKENS or 8192)")
+    parser.add_argument("--max-output-tokens", type=int, default=None, help="Max output tokens per turn (default: WORKER_MAX_OUTPUT_TOKENS or 16384)")
     parser.add_argument("--model", default=None, help="Model override (default: COLAB_SERVED_MODEL from .env)")
     parser.add_argument("--allowed-tools", default="", help="Optional comma-separated Claude Code --allowed-tools restriction")
     parser.add_argument("--revision-of", default="", help="Previous run_id if this is a targeted revision order")
@@ -784,7 +789,7 @@ def main() -> int:
     max_output_tokens = (
         args.max_output_tokens
         if args.max_output_tokens is not None
-        else int(cfg("WORKER_MAX_OUTPUT_TOKENS", "8192"))
+        else int(cfg("WORKER_MAX_OUTPUT_TOKENS", "16384"))
     )
     permission_mode = cfg("WORKER_PERMISSION_MODE", "bypassPermissions")
     sandbox_mode = (args.sandbox_mode or cfg("WORKER_SANDBOX_MODE", "container")).strip().lower()

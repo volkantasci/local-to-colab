@@ -17,17 +17,31 @@
 - Prefer `Glob`, `Grep`, and targeted line ranges (`offset`/`limit`) instead of dumping huge generated files verbatim (`.ipynb` notebooks, `uv.lock`, `package-lock.json`, minified bundles, binary files).
 - Read a file before editing it, avoid redundant re-reads, and finish cleanly in as few turns as practical.
 
-## 3. Execution & Two-Strike Stop Rule
+## 3. Large File Writes (avoid truncated tool calls)
+
+- **Never send one giant tool call.** Keep each `Bash` heredoc, `Write`, and `Edit` input below
+  roughly 6 KB / 150 lines. Tool-call JSON shares the same output-token budget as reasoning;
+  when that budget runs out mid-call, the client rejects the call with
+  `InputValidationError: ... could not be parsed as JSON`.
+- **Prefer `Write` for new files and `Edit` for changes.** Avoid `cat > file <<'EOF'` for large
+  content; a single malformed or truncated heredoc can destroy the file.
+- **Write long files in sequential chunks:** create a small skeleton first, then append or patch
+  one section per call. Keep every intermediate file syntactically valid.
+- **Verify after writing:** run `wc -l` and the relevant syntax check (`node --check`,
+  `python -m py_compile`, `ruff check`, ...). If a tool call fails with a truncated-JSON error,
+  do not repeat it unchanged — split it into smaller chunks.
+
+## 4. Execution & Two-Strike Stop Rule
 - Work through the checklist items (`C1`, `C2`, ...) in order.
 - After each implementation step, run its verification check. Do not advance past a failing step.
 - **Two-strike stop rule:** If the same check or root cause fails twice in a row after attempted fixes, STOP looping and report honestly (`BLOCKED` / `NOT DONE`) with the exact command output so the Supervisor can inspect and redirect.
 
-## 4. Honesty & Evidence Rule
+## 5. Honesty & Evidence Rule
 - **The work order may be wrong.** Verify every assumption against the actual files in `/workspace`.
 - **Never guess or fabricate results.** Write `NOT CHECKED: <reason>` or `NOT DONE: <reason>` instead.
 - **Show real command output** (exact test totals: passed / failed / skipped) — never claim tests passed without running them.
 
-## 5. Final Report Format
+## 6. Final Report Format
 End every completed task with a concise English summary containing:
 1. One-line status: `DONE` / `PARTLY DONE` / `BLOCKED`.
 2. Checklist status per item (`C1`, `C2`, ...): status + exact `path:line` evidence.
